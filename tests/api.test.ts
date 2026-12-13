@@ -1,0 +1,181 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import type { AddressInfo } from 'node:net';
+import type { Server } from 'node:http';
+
+let base = '';
+let server: Server;
+let tmp = '';
+
+// 1x1 transparent PNG
+const PNG = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==', 'base64');
+
+const j = async (url: string, init?: RequestInit) => {
+  const res = await fetch(base + url, { ...init, headers: init?.body && typeof init.body === 'string' ? { 'Content-Type': 'application/json' } : undefined });
+  const text = await res.text();
+  return { status: res.status, body: text ? (() => { try { return JSON.parse(text); } catch { return text; } })() : null, headers: res.headers };
+};
+const post = (url: string, body: unknown) => j(url, { method: 'POST', body: JSON.stringify(body) });
+
+beforeAll(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'netarch-test-'));
+  process.env.DATA_DIR = tmp;
+  const { createApp } = await import('../server/app.ts');
+  server = createApp().listen(0, '127.0.0.1');
+  await new Promise((r) => server.once('listening', r));
+  base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+});
+afterAll(async () => {
+  await new Promise((r) => server.close(r));
+  (await import('../server/db.ts')).db.close();
+  try { fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); } catch { /* temp dir cleanup is best effort on Windows */ }
+});
+
+async function newProject(name = 'API test') {
+  const r = await post('/api/projects', { name, organization: 'Org', building: { floorCount: 2 } });
+  expect(r.status).toBe(201);
+  return r.body;
+}
+async function addFloor(pid: string, file?: { data: Buffer; name: string; type: string }) {
+  const fd = new FormData();
+  fd.append('name', 'Ground'); fd.append('level', '0');
+  if (file) fd.append('file', new Blob([new Uint8Array(file.data)], { type: file.type }), file.name);
+  return j(`/api/projects/${pid}/floors`, { method: 'POST', body: fd });
+}
+
+describe('projects', () => {
+  it('creates, lists, loads and deletes a project', async () => {
+    const b = await newProject();
+    expect(b.project.settings.currency).toBe('INR');
+    const list = await j('/api/projects');
+    expect(list.body.some((p: { id: string }) => p.id === b.project.id)).toBe(true);
+    expect((await j(`/api/projects/${b.project.id}`)).status).toBe(200);
+    expect((await j(`/api/projects/${b.project.id}`, { method: 'DELETE' })).status).toBe(204);
+    expect((await j(`/api/projects/${b.project.id}`)).status).toBe(404);
+  });
+  it('validates input', async () => {
+    expect((await post('/api/projects', { name: '' })).status).toBe(400);
+    expect((await post('/api/projects', {})).status).toBe(400);
+  });
+  it('seeds a catalog of demo profiles only', async () => {
+    const c = await j('/api/catalog');
+    expect(c.body.length).toBeGreaterThan(5);
+    expect(c.body.every((p: { verification: string; price: unknown }) => p.verification === 'demo' && p.price === null)).toBe(true);
+  });
+});
+
+describe('persistence of collections', () => {
+  it('round-trips requirements and rejects foreign project ids', async () => {
+    const b = await newProject();
+    const pid = b.project.id;
+    const req = { id: crypto.randomUUID(), projectId: pid, key: 'endpoints.desktop', description: '', value: 12, priority: 'mandatory', quantityKind: 'fixed', source: 'technician', status: 'accepted', floorId: null };
+    expect((await j(`/api/projects/${pid}/collections/requirements`, { method: 'PUT', body: JSON.stringify([req]) })).status).toBe(200);
+    const again = await j(`/api/projects/${pid}`);
+    expect(again.body.requirements).toHaveLength(1);
+    expect(again.body.requirements[0].value).toBe(12);
+    const bad = await j(`/api/projects/${pid}/collections/requirements`, { method: 'PUT', body: JSON.stringify([{ ...req, projectId: crypto.randomUUID() }]) });
+    expect(bad.status).toBe(400);
+    expect((await j(`/api/projects/${pid}/collections/nonsense`, { method: 'PUT', body: '[]' })).status).toBe(404);
+  });
+});
+
+describe('floor plan uploads', () => {
+  it('stores a PNG and serves it with a safe type', async () => {
+    const b = await newProject();
+    const r = await addFloor(b.project.id, { data: PNG, name: 'plan.png', type: 'image/png' });
+    expect(r.status).toBe(201);
+    expect(r.body.previewName).toMatch(/\.png$/);
+    expect(r.body.pxPerM).toBeNull();
+    const f = await fetch(`${base}/files/${r.body.previewName}`);
+    expect(f.status).toBe(200);
+    expect(f.headers.get('content-type')).toBe('image/png');
+    expect(f.headers.get('x-content-type-options')).toBe('nosniff');
+  });
+  it('rejects files whose content does not match an allowed type, whatever the extension', async () => {
+    const b = await newProject();
+    const r = await addFloor(b.project.id, { data: Buffer.from('<svg onload=alert(1)>'), name: 'evil.png', type: 'image/png' });
+    expect(r.status).toBe(415);
+  });
+  it('requires a rendered preview for PDFs', async () => {
+    const b = await newProject();
+    const r = await addFloor(b.project.id, { data: Buffer.from('%PDF-1.4\n%%EOF'), name: 'plan.pdf', type: 'application/pdf' });
+    expect(r.status).toBe(400);
+  });
+  it('does not serve path traversal or unknown names', async () => {
+    expect((await fetch(`${base}/files/..%2F..%2Fpackage.json`)).status).toBe(404);
+    expect((await fetch(`${base}/files/${crypto.randomUUID()}.png`)).status).toBe(404);
+  });
+  it('stores a calibrated scale on the floor', async () => {
+    const b = await newProject();
+    const f = (await addFloor(b.project.id)).body;
+    const r = await j(`/api/floors/${f.id}`, { method: 'PATCH', body: JSON.stringify({ pxPerM: 12.5, scaleSource: 'calibrated', calibration: { a: { x: 0, y: 0 }, b: { x: 125, y: 0 }, meters: 10 } }) });
+    expect(r.status).toBe(200);
+    expect(r.body.pxPerM).toBe(12.5);
+    expect((await j(`/api/floors/${f.id}`, { method: 'PATCH', body: JSON.stringify({ pxPerM: -1 }) })).status).toBe(400);
+  });
+});
+
+describe('survey import', () => {
+  async function upload(pid: string, floorId: string, name: string, data: Buffer | string, type: string) {
+    const fd = new FormData();
+    fd.append('floorId', floorId); fd.append('name', 'S');
+    fd.append('file', new Blob([typeof data === 'string' ? data : new Uint8Array(data)], { type }), name);
+    return j(`/api/projects/${pid}/surveys`, { method: 'POST', body: fd });
+  }
+  it('imports measured CSV and rejects ambiguous or vendor files', async () => {
+    const b = await newProject();
+    const f = (await addFloor(b.project.id)).body;
+    const ok = await upload(b.project.id, f.id, 's.csv', 'x_px,y_px,rssi,band\n10,10,-60,5\n50,50,-75,5\n', 'text/csv');
+    expect(ok.status).toBe(201);
+    expect(ok.body.measurements).toHaveLength(2);
+    expect(ok.body.sourceType).toBe('structured-csv');
+    expect((await upload(b.project.id, f.id, 's.csv', 'x,y,rssi\n1,2,-60\n', 'text/csv')).status).toBe(422);
+    expect((await upload(b.project.id, f.id, 'site.esx', Buffer.from('PK\u0003\u0004zip'), 'application/zip')).status).toBe(415);
+  });
+  it('accepts a heatmap image but extracts no measurements', async () => {
+    const b = await newProject();
+    const f = (await addFloor(b.project.id)).body;
+    const r = await upload(b.project.id, f.id, 'heat.png', PNG, 'image/png');
+    expect(r.status).toBe(201);
+    expect(r.body.sourceType).toBe('heatmap-image');
+    expect(r.body.measurements).toHaveLength(0);
+    expect(r.body.parseNotes.join(' ')).toMatch(/no measurement/i);
+  });
+});
+
+describe('catalog verification rules', () => {
+  it('refuses to mark a product verified without evidence', async () => {
+    const r = await post('/api/catalog', { manufacturer: 'X', model: 'Y', category: 'switch', verification: 'verified' });
+    expect(r.status).toBe(400);
+    const ok = await post('/api/catalog', { manufacturer: 'X', model: 'Y', category: 'switch', verification: 'unverified' });
+    expect(ok.status).toBe(201);
+    expect(ok.body.price).toBeNull();
+  });
+});
+
+describe('reports', () => {
+  it('exports CSV and a valid PDF for a project', async () => {
+    const b = await newProject('Report project');
+    const pid = b.project.id;
+    const csv = await fetch(`${base}/api/projects/${pid}/reports/equipment.csv`);
+    expect(csv.status).toBe(200);
+    expect(csv.headers.get('content-type')).toMatch(/text\/csv/);
+    const pdf = await fetch(`${base}/api/projects/${pid}/reports/report.pdf`);
+    expect(pdf.status).toBe(200);
+    const buf = Buffer.from(await pdf.arrayBuffer());
+    expect(buf.subarray(0, 5).toString()).toBe('%PDF-');
+    expect((await fetch(`${base}/api/projects/${pid}/reports/nothing.csv`)).status).toBe(404);
+  });
+  it('AI features degrade gracefully when not configured', async () => {
+    const st = await j('/api/ai/status');
+    expect(st.body.configured).toBe(false);
+    const b = await newProject();
+    const r = await post(`/api/projects/${b.project.id}/ai/extract-requirements`, { text: '30 desktop computers and 4 IP cameras' });
+    expect(r.status).toBe(200);
+    expect(r.body.mode).toBe('keyword');
+    expect(r.body.candidates.every((c: { status: string }) => c.status === 'candidate')).toBe(true);
+    expect((await post('/api/ai/explain', { title: 'x' })).status).toBe(503);
+  });
+});

@@ -1,0 +1,147 @@
+import type { Product, ProjectBundle, ValidationResult } from './types.ts';
+import { CABLE_LABEL, buildEquipmentList, costReport, estimateLength, type CostReport, type EquipmentLine } from './cabling.ts';
+import { poeReports, portTable, portsOf, speedLabel, toProductMap, POE_LABEL, type PoeReport } from './ports.ts';
+import { rackSummary, type RackSummary } from './racks.ts';
+import { summarize, validate } from './validation.ts';
+import { analyzeSurvey, interpretationStats, recommendAps, recommendFromInterpretation, type Analysis, type ApRecommendation } from './wifi.ts';
+import { round } from './geometry.ts';
+
+export type Row = (string | number)[];
+export interface Table { title: string; columns: string[]; rows: Row[]; note?: string }
+
+export function formatPorts(ports: number[], labels: string[]): string {
+  if (!ports.length) return '—';
+  const s = [...ports].sort((a, b) => a - b);
+  const out: string[] = [];
+  let start = s[0], prev = s[0];
+  const flush = () => out.push(start === prev ? labels[start - 1] ?? String(start) : `${labels[start - 1] ?? start}–${labels[prev - 1] ?? prev}`);
+  for (let i = 1; i < s.length; i++) { if (s[i] === prev + 1) { prev = s[i]; continue; } flush(); start = prev = s[i]; }
+  flush();
+  return out.join(', ');
+}
+
+export interface WifiFloorReport { floorId: string; floorName: string; surveys: { name: string; type: string; synthetic: boolean; points: number; note: string }[]; analysis: Analysis | null; recommendations: ApRecommendation[]; imageSummary: string | null }
+
+export interface ReportModel {
+  generatedAt: string;
+  bundle: ProjectBundle;
+  equipment: EquipmentLine[];
+  cost: CostReport;
+  validation: ValidationResult[];
+  summary: ReturnType<typeof summarize>;
+  cableSchedule: Table;
+  ports: Table[];
+  poe: { report: PoeReport; name: string }[];
+  racks: { rack: ProjectBundle['racks'][number]; summary: RackSummary }[];
+  networks: Table;
+  wifi: WifiFloorReport[];
+  products: Map<string, Product>;
+}
+
+export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportModel {
+  const products = toProductMap(catalog);
+  const { project, devices, connections, floors, annotations, racks, rooms, surveys } = bundle;
+  const s = project.settings;
+  const name = (id: string) => devices.find((d) => d.id === id)?.name ?? '?';
+  const validation = validate({ settings: s, budget: project.budget, floors, rooms, annotations, devices, connections, racks, networks: bundle.networks, requirements: bundle.requirements, surveys, catalog });
+
+  const cableRows: Row[] = connections.map((c, i) => {
+    const a = devices.find((d) => d.id === c.aDeviceId), b = devices.find((d) => d.id === c.bDeviceId);
+    const len = estimateLength(c, devices, floors, annotations, s);
+    const la = a ? portsOf(a, products).map((p) => p.label) : [], lb = b ? portsOf(b, products).map((p) => p.label) : [];
+    return [
+      `C-${String(i + 1).padStart(3, '0')}`, name(c.aDeviceId), formatPorts(c.aPorts, la), name(c.bDeviceId), formatPorts(c.bPorts, lb), c.cableType ? CABLE_LABEL[c.cableType] : 'not set',
+      c.cableTypeSource === 'technician' ? 'technician' : 'suggested', c.count, len.perCableM ?? 'unknown', len.totalM ?? 'unknown',
+      len.source === 'technician' ? 'technician-entered' : len.source === 'estimate' ? 'ESTIMATE (not measured)' : 'unknown', c.purpose, c.status,
+    ];
+  });
+  const cableSchedule: Table = {
+    title: 'Cable schedule',
+    columns: ['ID', 'From', 'From port(s)', 'To', 'To port(s)', 'Cable', 'Type source', 'Qty', 'Length each (m)', 'Total (m)', 'Length basis', 'Purpose', 'Status'],
+    rows: cableRows,
+    note: 'Estimated lengths use rectilinear distance on the floor plan × slack + service loops + drops (project assumptions). They are not measured routes.',
+  };
+
+  const ports: Table[] = devices.filter((d) => ['switch', 'router', 'firewall'].includes(d.type) && portsOf(d, products).length).map((d) => ({
+    title: `Port allocation — ${d.name}`,
+    columns: ['Port', 'Speed', 'Media', 'Role', 'PoE', 'Connected to', 'Remote port'],
+    rows: portTable(d, devices, connections, products).map((r) => [r.port.label, speedLabel(r.port.speedMbps), r.port.media, r.port.role, POE_LABEL[r.port.poe], r.peerName ?? '(free)', r.peerPort ?? '']),
+  }));
+
+  const poe = poeReports(devices, connections, products).filter((r) => r.loads.length || r.budgetW != null).map((r) => ({ report: r, name: name(r.deviceId) }));
+
+  const nets: Table = {
+    title: 'Logical networks',
+    columns: ['Network', 'VLAN', 'Subnet', 'Gateway', 'Purpose', 'Devices', 'Basis'],
+    rows: bundle.networks.map((n) => [n.name, n.vlanId ?? '—', n.subnet, n.gateway, n.purpose, devices.filter((d) => d.networkIds.includes(n.id)).map((d) => d.name).join(', '), n.origin === 'generated' ? `ASSUMPTION: ${n.assumption}` : 'technician']),
+  };
+
+  const wifi: WifiFloorReport[] = floors.map((f) => {
+    const fs = surveys.filter((x) => x.floorId === f.id);
+    const structured = fs.filter((x) => x.measurements.length);
+    const analysis = structured.length ? analyzeSurvey(structured[structured.length - 1], f, rooms, s) : null;
+    const recs = analysis ? recommendAps(analysis, f, devices, structured[structured.length - 1].observedAps, s) : [];
+    const img = fs.find((x) => x.interpretation);
+    if (img?.interpretation) recs.push(...recommendFromInterpretation(img.interpretation, img, f));
+    const st = img?.interpretation ? interpretationStats(img.interpretation) : null;
+    return {
+      floorId: f.id, floorName: f.name, analysis, recommendations: recs,
+      surveys: fs.map((x) => ({ name: x.name, type: x.sourceType, synthetic: x.synthetic, points: x.measurements.length, note: x.sourceType === 'heatmap-image' ? 'Image only: inferred colours, no measurements' : x.sourceType === 'pdf-report' ? 'Stored for reference; contents not analysed' : 'Structured measurements' })),
+      imageSummary: st ? `Image-inferred (not measured): ~${st.weakPct}% of coloured area weak, ${st.mediumPct}% medium, ${st.strongPct}% strong; ${st.coveredPct}% of image covered by heatmap colours.` : null,
+    };
+  });
+
+  return {
+    generatedAt: new Date().toISOString(), bundle, equipment: buildEquipmentList(devices, products, racks, s.currency), cost: costReport(devices, connections, racks, floors, annotations, products, s, project.budget),
+    validation, summary: summarize(validation), cableSchedule, ports, poe, racks: racks.map((r) => ({ rack: r, summary: rackSummary(r, devices, products) })), networks: nets, wifi, products,
+  };
+}
+
+export function equipmentTable(m: ReportModel): Table {
+  const cur = m.cost.currency;
+  return {
+    title: 'Equipment list',
+    columns: ['Item', 'Category', 'Manufacturer', 'Model', 'SKU', 'Qty', 'Specifications', `Unit price (${cur})`, `Total (${cur})`, 'Price source', 'Product page', 'Datasheet', 'Verification', 'Last verified'],
+    rows: m.equipment.map((l) => [
+      l.deviceNames.length > 3 ? `${l.deviceNames.slice(0, 3).join(', ')} +${l.deviceNames.length - 3}` : l.deviceNames.join(', '), l.category, l.manufacturer || '—', l.model || '—', l.sku || '—', l.qty, l.specsSummary,
+      l.unitPrice ?? 'not available', l.total ?? 'not available', l.priceNote, l.product?.officialUrl ?? 'no verified link', l.product?.datasheetUrl ?? 'no verified link',
+      l.product ? l.product.verification.toUpperCase() : 'NO PRODUCT SELECTED', l.product?.lastVerified ?? '—',
+    ]),
+    note: 'Prices are shown only when recorded in the catalog with a source and date. “not available” means unknown, not free.',
+  };
+}
+
+export function validationTable(m: ReportModel): Table {
+  return {
+    title: 'Validation report',
+    columns: ['Status', 'Category', 'Rule', 'Finding', 'Detail', 'Recommended correction'],
+    rows: m.validation.map((r) => [r.status.toUpperCase(), r.category, r.rule, r.title, r.description, r.recommendation]),
+  };
+}
+
+export function costTable(m: ReportModel): Table {
+  const c = m.cost;
+  const rows: Row[] = [];
+  for (const l of c.lines.filter((x) => !x.category.startsWith('endpoint'))) rows.push(['Hardware', l.name, l.qty, l.unitPrice ?? 'n/a', l.total ?? 'n/a']);
+  for (const k of c.cable) rows.push(['Cable', `${CABLE_LABEL[k.type]} (estimated metres)`, k.metres, k.unitPrice ?? 'n/a', k.total ?? 'n/a']);
+  rows.push(['', 'Known hardware total', '', '', round(c.hardwareTotal, 2)]);
+  rows.push(['', 'Known cable total', '', '', round(c.cableTotal, 2)]);
+  rows.push(['', c.complete ? 'Total estimate' : 'Total of KNOWN items only (lower bound)', '', '', round(c.grandTotalKnown, 2)]);
+  if (c.budget != null) rows.push(['', 'Project budget', '', '', c.budget]);
+  return { title: 'Cost report', columns: ['Type', 'Item', 'Qty / m', `Unit price (${c.currency})`, `Total (${c.currency})`], rows, note: c.complete ? undefined : `INCOMPLETE: ${c.hardwareMissing} unpriced hardware line(s)${c.cableMissingPrice.length ? `, no rate for ${c.cableMissingPrice.join(', ')}` : ''}${c.cableUnknownLengthConnections ? `, ${c.cableUnknownLengthConnections} connection(s) with unknown length` : ''}. Installation labour is not included.` };
+}
+
+export function racksTable(m: ReportModel): Table {
+  const rows: Row[] = [];
+  for (const { rack, summary } of m.racks) for (const it of [...summary.items].sort((a, b) => b.uStart - a.uStart)) rows.push([rack.name, `${it.uStart}${it.heightU && it.heightU > 1 ? '–' + (it.uStart + it.heightU - 1) : ''}`, it.device?.name ?? '?', it.heightU != null ? `${it.heightU}U` : 'unknown', `${summary.usedU}/${summary.totalU}U`]);
+  return { title: 'Rack elevations', columns: ['Rack', 'U position', 'Equipment', 'Height', 'Rack usage (known)'], rows };
+}
+
+export function toCsv(t: Table): string {
+  const esc = (v: string | number) => {
+    let s = String(v);
+    if (typeof v === 'string' && /^[=+\-@\t\r]/.test(s)) s = "'" + s; // neutralise spreadsheet formula injection
+    return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return '\uFEFF' + [t.columns, ...t.rows].map((r) => r.map(esc).join(',')).join('\r\n') + '\r\n';
+}
