@@ -1,15 +1,16 @@
 import { useMemo, useState } from 'react';
 import type { Connection, ConnectionPurpose, Device, LogicalNetwork, Pt, Rack, CableType } from '@shared/types.ts';
+import { routeCable } from '@shared/routing.ts';
 import { generatePlan } from '@shared/planner.ts';
 import { allocatePorts, portSummary, portTable, poeReports, POE_LABEL, speedLabel } from '@shared/ports.ts';
 import { CABLE_LABEL, applyCableSuggestions, buildEquipmentList, estimateLength } from '@shared/cabling.ts';
 import { autoPlaceRack, rackHeight, rackSummary } from '@shared/racks.ts';
-import { checkNetworks } from '@shared/net.ts';
+import { assignedHosts, checkNetworks } from '@shared/net.ts';
 import { uid } from '@shared/geometry.ts';
 import { useStore } from '../store.ts';
 import { useDerived } from '../derived.ts';
 import { Badge, Card, Field, NumInput, confirmAction, fmt, money } from '../ui.tsx';
-import { DeviceGlyph, TYPE_COLOR, TYPE_LABEL } from '../shapes.tsx';
+import { DeviceGlyph, planLabels, TYPE_COLOR, TYPE_LABEL } from '../shapes.tsx';
 import { DeviceInspector } from '../DeviceInspector.tsx';
 import { PlanCanvas } from '../PlanCanvas.tsx';
 
@@ -155,21 +156,25 @@ function MapTab() {
   const floor = bundle.floors.find((f) => f.id === floorId) ?? bundle.floors[0];
   if (!floor) return <div className="card"><div className="empty">Add a floor first.</div></div>;
   const devs = bundle.devices.filter((d) => d.floorId === floor.id);
-  const ids = new Set(devs.map((d) => d.id));
   return (
     <>
-      <div className="toolbar"><select className="input" style={{ width: 180 }} value={floor.id} onChange={(e) => setFloor(e.target.value)} aria-label="Floor">{bundle.floors.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select><span className="muted small">Read-only view of placed devices and links. Edit positions on the Floor plans page.</span></div>
+      <div className="toolbar"><select className="input" style={{ width: 180 }} value={floor.id} onChange={(e) => setFloor(e.target.value)} aria-label="Floor">{bundle.floors.map((f) => <option key={f.id} value={f.id}>{f.name}</option>)}</select><span className="muted small">Dashed routes are unverified. Red indicates conflict, green indicates technician confirmation. Edit positions on the Floor plans page.</span></div>
       <PlanCanvas floor={floor} onPlanDown={() => { select(null); return false; }}>
         {({ k }) => (
           <g>
             {bundle.rooms.filter((r) => r.floorId === floor.id).map((r) => <rect key={r.id} x={r.geometry.x} y={r.geometry.y} width={r.geometry.w} height={r.geometry.h} fill="rgba(31,95,191,.07)" stroke="#8fb0e3" strokeWidth={1 / k} />)}
             {bundle.connections.map((c) => {
-              const a = devs.find((d) => d.id === c.aDeviceId), b = devs.find((d) => d.id === c.bDeviceId);
-              if (!a || !b) return null;
-              return <line key={c.id} x1={a.x} y1={a.y} x2={b.x} y2={b.y} stroke={c.cableType?.startsWith('fiber') ? '#d97706' : '#475569'} strokeWidth={(c.count > 1 ? 2.5 : 1.5) / k} opacity={0.75} />;
+              const route = routeCable(c,bundle.devices,bundle.floors,bundle.annotations,bundle);
+              const leg = route.legs.find(l=>l.floorId===floor.id);
+              if (!leg) return null;
+              return <polyline key={c.id} points={leg.points.map(p=>p.x+','+p.y).join(' ')} fill="none"
+                stroke={route.conflict?'#dc2626':route.status==='verified installed'?'#15803d':'#475569'}
+                strokeDasharray={route.status==='verified installed'?undefined:6/k+' '+4/k}
+                strokeWidth={(c.count>1?2.5:1.5)/k}><title>{route.status} · {route.notes.join(' ')}</title></polyline>;
             })}
-            {devs.map((d) => <DeviceGlyph key={d.id} d={d} k={k} selected={selected?.id === d.id} onPointerDown={(e) => { e.stopPropagation(); select({ kind: 'device', id: d.id }); }} />)}
-            {ids.size === 0 && null}
+            {bundle.racks.filter(r=>r.floorId===floor.id && (r.positionKnown || r.origin==='generated')).map(r=>
+              <text key={r.id} x={r.x} y={r.y} fontSize={12/k}>{r.name}</text>)}
+            {planLabels(devs, k).map(({ d, offset }) => <DeviceGlyph key={d.id} d={d} k={k} labelOffset={offset} selected={selected?.id === d.id} onPointerDown={(e) => { e.stopPropagation(); select({ kind: 'device', id: d.id }); }} />)}
           </g>
         )}
       </PlanCanvas>
@@ -228,7 +233,7 @@ function ConnectionsTab() {
 
   const reallocate = (cs: Connection[]) => {
     const al = allocatePorts(devices, cs, products);
-    return applyCableSuggestions(al.connections, devices, floors, annotations, products, project.settings);
+    return applyCableSuggestions(al.connections, devices, floors, annotations, products, project.settings, bundle);
   };
   const patch = (id: string, p: Partial<Connection>) => update('connections', (cs) => cs.map((c) => (c.id === id ? { ...c, ...p } : c)));
   const add = () => {
@@ -256,7 +261,7 @@ function ConnectionsTab() {
           <div style={{ overflowX: 'auto' }}><table className="t"><thead><tr><th>From</th><th>To</th><th className="num">Links</th><th>Ports</th><th>Purpose</th><th>Cable</th><th className="num">Length / cable</th><th>Status</th><th /></tr></thead>
             <tbody>{connections.map((c) => {
               const A = byId.get(c.aDeviceId), B = byId.get(c.bDeviceId);
-              const len = A && B ? estimateLength(c, devices, floors, annotations, project.settings) : null;
+              const len = A && B ? estimateLength(c, devices, floors, annotations, project.settings, bundle) : null;
               return (
                 <tr key={c.id}>
                   <td>{A?.name ?? '?'}</td><td>{B?.name ?? '?'}</td>
@@ -274,7 +279,23 @@ function ConnectionsTab() {
                     <NumInput value={c.lengthOverrideM} min={0} onChange={(v) => patch(c.id, { lengthOverrideM: v })} placeholder={len?.perCableM != null ? `${fmt(len.perCableM, 1)} est.` : 'unknown'} />
                     <div className="faint small">{c.lengthOverrideM != null ? 'technician-entered' : len?.source === 'estimate' ? 'estimated' : 'unknown'}</div>
                   </td>
-                  <td><select className="input" value={c.status} onChange={(e) => patch(c.id, { status: e.target.value as Connection['status'] })}><option value="planned">planned</option><option value="existing">existing</option><option value="installed">installed</option></select></td>
+                  <td>{len && <details style={{minWidth:150}}>
+                    <summary>Route · {len.route.status}</summary>
+                    <div style={{width:260,whiteSpace:'normal'}} className="small">
+                      <Field label="Route and length evidence (method, record ID, date)"><textarea className="input" rows={2} maxLength={2000} value={c.notes} onChange={e=>patch(c.id,{notes:e.target.value})}/></Field>
+                      {len.parts && Object.entries(len.parts).map(([key,v])=><div key={key}>{key} · {fmt(v,2)} m</div>)}
+                      <p>{len.assumptions.join(' ')}</p>
+                      <div>Used · {len.route.ids.map(id=>annotations.find(p=>p.id===id)?.label).join(' / ') || 'none'}</div>
+                      <Field label="Append pathway in run order"><select className="input" value="" disabled={(c.pathIds?.length??0)>=30} onChange={e=>patch(c.id,{pathIds:[...(c.pathIds??[]),e.target.value],routeProof:undefined})}>
+                        <option value="" disabled>Choose drawn path…</option>
+                        {annotations.filter(p=>[A?.floorId,B?.floorId].includes(p.floorId) && !['restricted','riser'].includes(p.kind) && !c.pathIds?.includes(p.id)).map(p=>
+                          <option key={p.id} value={p.id}>{floors.find(f=>f.id===p.floorId)?.name} · {p.label} · {p.id.slice(0,6)}</option>)}
+                      </select></Field>
+                      {A?.floorId!==B?.floorId && <Field label="Shaft ID"><input className="input" maxLength={64} value={c.shaft??''} placeholder="Automatic" onChange={e=>patch(c.id,{shaft:e.target.value,routeProof:undefined})}/></Field>}
+                      <button className="btn sm" onClick={()=>patch(c.id,{pathIds:[],shaft:undefined,routeProof:undefined})}>Automatic routing</button>
+                      {len.route.signature && <label className="check"><input type="checkbox" checked={len.route.status==='verified installed'} onChange={e=>patch(c.id,{routeProof:e.target.checked?len.route.signature:undefined})}/>I verified the entire installed path, including tails and penetrations, on site</label>}
+                    </div>
+                  </details>}<select className="input" value={c.status} onChange={(e) => patch(c.id, { routeProof:undefined, status: e.target.value as Connection['status'] })}><option value="planned">planned</option><option value="existing">existing</option><option value="installed">installed</option></select></td>
                   <td><button className="btn sm danger" aria-label="Delete connection" onClick={() => update('connections', (cs) => cs.filter((x) => x.id !== c.id))}>✕</button></td>
                 </tr>
               );
@@ -330,21 +351,22 @@ function PortsTab() {
 
 // ------------------------------------------------------------------ racks
 function RacksTab() {
+  const [face,setFace] = useState<'front'|'rear'>('front');
   const bundle = useStore((s) => s.bundle)!;
   const update = useStore((s) => s.update);
   const catalog = useStore((s) => s.catalog);
   const { products } = useDerived();
   const { racks, devices, project } = bundle;
-  const rackable = devices.filter((d) => ['switch', 'router', 'firewall', 'server', 'patch-panel'].includes(d.type));
-  const patch = (id: string, p: Partial<Rack>) => update('racks', (rs) => rs.map((r) => (r.id === id ? { ...r, ...p, origin: 'manual' } : r)));
+  const rackable = devices.filter((d) => ['switch', 'router', 'firewall', 'server', 'patch-panel','controller','ups'].includes(d.type));
+  const patch = (id: string, p: Partial<Rack>) => update('racks', (rs) => rs.map((r) => (r.id === id ? { ...r, positionKnown:r.positionKnown??r.origin==='generated', ...p, origin: 'manual' } : r)));
 
   const addRack = () => {
-    const r: Rack = { id: uid(), projectId: project.id, name: `RACK-${String(racks.length + 1).padStart(2, '0')}`, productId: null, totalU: project.settings.defaultRackU, widthMm: 600, depthMm: 1000, floorId: bundle.floors[0]?.id ?? null, x: 0, y: 0, items: [], origin: 'manual' };
+    const r: Rack = { id: uid(), projectId: project.id, name: `RACK-${String(racks.length + 1).padStart(2, '0')}`, productId: null, totalU: project.settings.defaultRackU, widthMm: 0, depthMm: 0, floorId: bundle.floors[0]?.id ?? null, x: 0, y: 0, items: [], origin: 'manual' };
     update('racks', (rs) => [...rs, r]);
   };
   return (
     <>
-      <div className="row" style={{ marginBottom: 8 }}><button className="btn primary" onClick={addRack}>Add rack</button><span className="muted small">Rack dimensions default to common 19″ values — an assumption until you pick a rack product or enter real sizes.</span></div>
+      <div className="row" style={{ marginBottom: 8 }}><button className="btn primary" onClick={addRack}>Add rack</button><span className="muted small">Enter enclosure dimensions and limits. Both faces reserve the full U span.</span></div>
       {racks.length === 0 && <div className="card"><div className="empty">No racks.</div></div>}
       {racks.map((r) => {
         const sum = rackSummary(r, devices, products);
@@ -358,19 +380,29 @@ function RacksTab() {
             </div>
             <div className="row" style={{ alignItems: 'flex-start', gap: 20 }}>
               <div>
-                <div className="small muted" style={{ marginBottom: 4 }}>{sum.usedU}U used · {sum.freeU}U free</div>
+                <select aria-label="Rack view" className="input" value={face} onChange={e=>setFace(e.target.value as typeof face)}><option value="front">Front</option><option value="rear">Rear</option></select>
+                <div className="small muted">{sum.usedU}U known · {sum.items.some(i=>!i.heightU)?'free U unknown':sum.freeU+'U free'}</div>
                 <div style={{ border: '2px solid #334155', background: '#f1f5f9', width: 200 }}>
                   {Array.from({ length: r.totalU }, (_, i) => r.totalU - i).map((u) => {
-                    const it = sum.items.find((x) => u >= x.uStart && u < x.uStart + (x.heightU ?? 1));
+                    const it = sum.items.find((x) => x.face===face && u >= x.uStart && u < x.uStart + (x.heightU ?? 1));
                     const top = it && u === it.uStart + (it.heightU ?? 1) - 1;
                     return <div key={u} style={{ height: 16, display: 'flex', alignItems: 'center', borderBottom: '1px solid #cbd5e1', fontSize: 10, background: it ? (it.overlaps.length || it.outOfRange ? '#fecaca' : TYPE_COLOR[it.device?.type ?? 'switch']) : undefined, color: it ? '#fff' : '#94a3b8' }}><span style={{ width: 22, textAlign: 'right', paddingRight: 4, color: it ? '#fff' : '#94a3b8' }}>{u}</span>{top && <strong style={{ whiteSpace: 'nowrap', overflow: 'hidden' }}>{it!.device?.name ?? '?'}</strong>}</div>;
                   })}
                 </div>
               </div>
               <div style={{ flex: 1 }}>
+                <div className="row" style={{flexWrap:'wrap'}}>
+                  <Field label="Floor"><select className="input" value={r.floorId??''} onChange={e=>patch(r.id,{floorId:e.target.value||null,positionKnown:false})}><option value="">Unknown</option>{bundle.floors.map(f=><option key={f.id} value={f.id}>{f.name}</option>)}</select></Field>
+                  {([['widthMm','Width mm'],['depthMm','Depth mm'],['clearanceMm','Clearance mm'],['maxKg','Limit kg'],['supplyW','Supply W'],['coolingW','Cooling W'],['x','Plan X px'],['y','Plan Y px']] as const).map(([key,label])=>
+                    <div key={key} style={{width:105}}><Field label={label}><NumInput value={key==='depthMm'||key==='widthMm'?r[key]||null:r[key]} placeholder="Unknown" min={0} onChange={v=>patch(r.id,{[key]:['widthMm','depthMm','x','y'].includes(key)?v??0:key==='clearanceMm'?v??undefined:v||undefined})}/></Field></div>)}
+                  <label className="check"><input type="checkbox" checked={r.positionKnown??r.origin==='generated'} onChange={e=>patch(r.id,{positionKnown:e.target.checked})}/>Use rack X/Y for routes</label>
+                </div>
+                <Field label="Rack and limits evidence (record ID and date)"><input className="input" maxLength={240} value={r.reference??''} onChange={e=>patch(r.id,{reference:e.target.value})}/></Field>
+                <p className="small">Load {sum.weightKg??'unknown'} kg · input / heat estimate {sum.powerW??'unknown'} W · depth remaining {sum.clearanceMm??'unknown'} mm</p>
                 <table className="t"><thead><tr><th>Device</th><th className="num">Start U</th><th className="num">Height</th><th>Fit</th><th /></tr></thead>
                   <tbody>{sum.items.map((it) => (
-                    <tr key={it.deviceId}><td>{it.device?.name ?? 'missing'}</td>
+                    <tr key={it.deviceId}><td>{it.device?.name ?? 'missing'}<div className="small">{it.widthMm||'?'} × {it.depthMm||'?'} mm · {it.weightKg??'?'} kg</div>
+                      <select aria-label="Mount face" className="input" value={it.face} onChange={e=>patch(r.id,{items:r.items.map(x=>x.deviceId===it.deviceId?{...x,face:e.target.value as typeof face}:x)})}><option value="front">Front</option><option value="rear">Rear</option></select></td>
                       <td style={{ width: 90 }}><NumInput value={it.uStart} min={1} step={1} onChange={(v) => v && patch(r.id, { items: r.items.map((x) => (x.deviceId === it.deviceId ? { ...x, uStart: Math.round(v) } : x)) })} /></td>
                       <td className="num">{it.heightU != null ? `${it.heightU}U` : <span className="muted">unknown</span>}</td>
                       <td className="small">{it.fit !== 'ok' && <Badge kind="unverified">{it.fit}</Badge>}{it.overlaps.length > 0 && <Badge kind="fail">overlap</Badge>}{it.outOfRange && <Badge kind="fail">outside rack</Badge>}</td>
@@ -397,7 +429,7 @@ function NetworksTab() {
   const bundle = useStore((s) => s.bundle)!;
   const update = useStore((s) => s.update);
   const { networks, devices, project } = bundle;
-  const hostsOf = (n: LogicalNetwork) => devices.filter((d) => d.networkIds.includes(n.id)).reduce((s, d) => s + d.quantity, 0);
+  const hostsOf = (n: LogicalNetwork) => assignedHosts(n, devices);
   const issues = useMemo(() => checkNetworks(networks, hostsOf), [networks, devices]); // eslint-disable-line react-hooks/exhaustive-deps
   const patch = (id: string, p: Partial<LogicalNetwork>) => update('networks', (ns) => ns.map((n) => (n.id === id ? { ...n, ...p, origin: 'technician' } : n)));
   return (
@@ -416,7 +448,11 @@ function NetworksTab() {
               <td className="num">{hostsOf(n)}</td>
               <td><input className="input" value={n.purpose} onChange={(e) => patch(n.id, { purpose: e.target.value })} /></td>
               <td className="small muted" style={{ maxWidth: 220 }}><Badge kind={n.origin === 'generated' ? 'gen' : 'tech'}>{n.origin}</Badge> {n.assumption}{is.map((i, k) => <div key={k} style={{ color: i.level === 'fail' ? 'var(--fail)' : 'var(--warn)' }}>{i.message}</div>)}</td>
-              <td><button className="btn sm danger" onClick={() => update('networks', (ns) => ns.filter((x) => x.id !== n.id))}>✕</button></td>
+              <td><button className="btn sm danger" onClick={() => {
+                update('devices', ds => ds.map(d => d.networkIds.includes(n.id)
+                  ? { ...d, networkIds: d.networkIds.filter(id => id !== n.id) } : d));
+                update('networks', ns => ns.filter(x => x.id !== n.id));
+              }}>✕</button></td>
             </tr>);
         })}</tbody></table></div>
       {networks.length === 0 && <div className="empty">No logical networks.</div>}

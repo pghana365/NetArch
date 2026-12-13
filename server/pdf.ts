@@ -1,3 +1,4 @@
+import { routeCable } from '../shared/routing.ts';
 import PDFDocument from 'pdfkit';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -118,8 +119,15 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
         }
         const onFloor = dev.filter((d) => d.floorId === f.id);
         for (const c of conn) {
-          const a = onFloor.find((d) => d.id === c.aDeviceId), bb = onFloor.find((d) => d.id === c.bDeviceId);
-          if (a && bb) doc.moveTo(X(a.x), Y(a.y)).lineTo(X(bb.x), Y(bb.y)).strokeColor(c.purpose === 'uplink' || c.purpose === 'inter-floor' ? '#1d4ed8' : '#94a3b8').lineWidth(0.5).stroke();
+          const route = routeCable(c,dev,m.bundle.floors,m.bundle.annotations,m.bundle);
+          const points = route.legs.find(l=>l.floorId===f.id)?.points;
+          if (!points) continue;
+          const installed = route.status==='verified installed';
+          doc.save();
+          if (!installed) doc.dash(3,{space:2});
+          doc.moveTo(X(points[0].x),Y(points[0].y));
+          for (const p of points.slice(1)) doc.lineTo(X(p.x),Y(p.y));
+          doc.strokeColor(route.conflict?'#dc2626':installed?'#15803d':'#475569').lineWidth(0.7).stroke().restore();
         }
         for (const d of onFloor) {
           doc.circle(X(d.x), Y(d.y), 3.5).fillAndStroke(COLORS[d.type] ?? '#334155', '#ffffff');
@@ -128,12 +136,16 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
         doc.restore();
         doc.y = top + b.h * k + 4;
         doc.x = 36;
-        para(`Scale: ${f.pxPerM ? `${round(f.pxPerM, 2)} px/m (technician-calibrated)` : 'NOT CALIBRATED'}.  Dashed boxes = rooms; amber = equipment room; purple = tray; cyan = conduit; red = restricted. Device positions are ${m.bundle.devices.some((d) => d.origin === 'generated') ? 'partly PROPOSED by the planner' : 'technician-placed'}.`, 7, '#64748b');
+        para(`Scale: ${f.pxPerM ? `${round(f.pxPerM, 2)} px/m (technician-calibrated)` : 'NOT CALIBRATED'}.  Dashed runs unverified, green runs technician-confirmed. Dashed boxes = rooms; amber = equipment room; purple = tray; cyan = conduit; red = restricted. Device positions are ${m.bundle.devices.some((d) => d.origin === 'generated') ? 'partly PROPOSED by the planner' : 'technician-placed'}.`, 7, '#64748b');
       } else para('No floor-plan image uploaded for this floor.');
     }
 
     h1('5. Cabling & port allocation');
-    table(m.cableSchedule, [0.6, 1.3, 1, 1.3, 1, 1, 0.8, 0.4, 0.7, 0.7, 1.3, 0.8, 0.7]);
+    const schedule = m.cableSchedule;
+    table({...schedule,columns:schedule.columns.slice(0,11),rows:schedule.rows.map(row=>row.slice(0,11))},
+      [2,1.3,1,1.3,1,1,0.9,0.9,1,1.2,1.2]);
+    table({title:'Cable length breakdown',columns:[schedule.columns[0],...schedule.columns.slice(11)],
+      rows:schedule.rows.map(row=>[row[0],...row.slice(11)])},[2,1,1,1,1,1,1,1,2,4]);
     for (const t of m.ports) table(t, [0.6, 0.6, 0.6, 0.7, 1, 1.6, 0.8]);
     if (m.poe.length) table({
       title: 'PoE budget summary', columns: ['Switch', 'Budget (W)', 'Known load (W)', 'Remaining (W)', 'Powered ports', 'Unknown-draw ports', 'Issues'],
@@ -156,13 +168,13 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
         const h = it.heightU ?? 1;
         const y = topY + (rack.totalU - (it.uStart + h - 1)) * unitH;
         doc.rect(rx + 1, y + 0.5, rw - 2, unitH * h - 1).fillAndStroke(it.heightU == null ? '#fecaca' : (COLORS[it.device?.type ?? ''] ?? '#334155'), '#ffffff');
-        doc.font('Helvetica-Bold').fontSize(Math.min(6, unitH - 1)).fillColor('#ffffff').text(it.device?.name ?? '?', rx + 4, y + 1.5, { width: rw - 8, lineBreak: false });
+        doc.font('Helvetica-Bold').fontSize(Math.min(6, unitH - 1)).fillColor('#ffffff').text(it.face+' '+(it.device?.name ?? '?'), rx + 4, y + 1.5, { width: rw - 8, lineBreak: false });
       }
       rx += rw + 40;
     }
     doc.addPage();
     doc.y = 36;
-    table(racksTable(m), [1, 1, 2, 1, 1]);
+    table(racksTable(m), [1, 1, 1, 2, 1, 1]);
 
     h1('7. Wi-Fi survey summary');
     banner('Measured data describes the EXISTING surveyed state only. Proposed AP positions are recommendations and are not verified until installed and re-surveyed.');
@@ -184,6 +196,11 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
     h1('9. Assumptions');
     const s = p.settings;
     para(`Project assumptions: AP coverage area ${s.apCoverageAreaM2} m² per AP; ${s.clientsPerAp} clients per AP; spare-port target ${s.expansionPercent}%; cable slack ×${s.cableSlackFactor}; service loop ${s.serviceLoopM} m per end; vertical drop ${s.dropHeightM} m per end; copper limit ${s.copperMaxM} m; weak-coverage threshold ${s.rssiThresholdDbm} dBm. All values are editable planning assumptions, not measured facts.`);
+
+    h1('10. Pilot evidence');
+    const evidence = m.evidence;
+    const compact = (value: string | number) => String(value).length > 220 ? String(value).slice(0, 200)+'... see evidence CSV' : value;
+    table({...evidence,rows:evidence.rows.map(row=>row.map(compact))},[1,2,3,2,2]);
 
     // footer on every page
     const pages = doc.bufferedPageRange();

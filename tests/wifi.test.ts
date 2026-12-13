@@ -113,3 +113,21 @@ describe('structured field survey workflow', () => {
     expect(compareSurveys(before, { ...after, synthetic: false }, floor, settings, '5', 'Lab')).toBeNull();
   });
 });
+
+it('keeps incomplete capture times separate from upload time and flags evidence age',async()=>{
+  const { captureEvidence, reviewDate }=await import('../shared/evidence.ts');
+  const now=Date.parse('2026-01-01T00:00:00Z');
+  expect(reviewDate('2025-11-01',30,now)).toBe('review due');
+  expect(reviewDate('2025-11-01',365,now)).toBe('dated');
+  expect(captureEvidence([{timestamp:'2027-01-01T00:00:00Z'},{}],now)).toMatchObject({dated:0,status:'incomplete dates',range:'unknown'});
+  expect(captureEvidence([{timestamp:'2020-01-01T00:00:00Z'}],now).status).toBe('review due');
+});
+
+it('does not pass coverage on undated partial readings',async()=>{
+  const { validate }=await import('../shared/validation.ts');
+  const sv={...survey([sample(2,2,-40),sample(2,6,-40),sample(6,2,-40)]),synthetic:false};
+  const rows=validate({settings:{...settings,surveyInterpolationRadiusM:2},budget:null,devices:[],connections:[],
+    floors:[floor],rooms:[],annotations:[],racks:[],requirements:[],catalog:[],surveys:[sv]});
+  for(const rule of ['WF-NODATA','WF-EVIDENCE','WF-WEAK'])
+    expect(rows).toContainEqual(expect.objectContaining({rule,status:'unverified'}));
+});

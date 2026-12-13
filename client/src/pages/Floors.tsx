@@ -4,7 +4,7 @@ import { useStore } from '../store.ts';
 import { api } from '../api.ts';
 import { PlanCanvas } from '../PlanCanvas.tsx';
 import { Badge, Field, Modal, NumInput, confirmAction, fmt } from '../ui.tsx';
-import { DeviceGlyph, TYPE_LABEL, newDevice, nextName } from '../shapes.tsx';
+import { DeviceGlyph, planLabels, TYPE_LABEL, newDevice, nextName } from '../shapes.tsx';
 import { DeviceInspector } from '../DeviceInspector.tsx';
 import { dist, uid } from '@shared/geometry.ts';
 import { isPdf, renderPdfFirstPage } from '../pdfRender.ts';
@@ -47,7 +47,7 @@ export function FloorsPage() {
   const [adding, setAdding] = useState(false);
   const [show, setShow] = useState({ rooms: true, devices: true, annotations: true });
 
-  useEffect(() => { setDraft([]); setRubber(null); setCalib({ a: null, b: null }); }, [tool, floorId]);
+  useEffect(() => { setMeters(null); setDraft([]); setRubber(null); setCalib({ a: null, b: null }); }, [tool, floorId]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
@@ -88,12 +88,12 @@ export function FloorsPage() {
     setDraft([]);
   }
 
-  async function applyCalibration() {
+  async function applyCalibration(reference: string) {
     if (!floor || !calib.a || !calib.b || !meters) return;
     const px = dist(calib.a, calib.b);
     if (px < 2) { say('The two points are too close together.', true); return; }
     try {
-      const f = await api.patchFloor(floor.id, { pxPerM: px / meters, scaleSource: 'calibrated', calibration: { a: calib.a, b: calib.b, meters } });
+      const f = await api.patchFloor(floor.id, { pxPerM: px / meters, scaleSource: 'calibrated', calibration: { a: calib.a, b: calib.b, meters, reference: reference.trim() } });
       updateFloor(f); setCalib({ a: null, b: null }); setMeters(null); setTool('select');
       say(`Scale set: ${fmt(f.pxPerM, 2)} px per metre`);
     } catch (e) { say((e as Error).message, true); }
@@ -197,6 +197,7 @@ export function FloorsPage() {
                 );
               })}
               {show.annotations && anns.map((a) => {
+                if (!a.points.length) return null;
                 const st = ANN_STYLE[a.kind]; const sel = selected?.kind === 'annotation' && selected.id === a.id;
                 const pts = a.points.map((p) => `${p.x},${p.y}`).join(' ');
                 const onDown = (e: React.PointerEvent) => { if (tool !== 'select') return; e.stopPropagation(); select({ kind: 'annotation', id: a.id }); };
@@ -213,8 +214,8 @@ export function FloorsPage() {
               {calib.a && <circle cx={calib.a.x} cy={calib.a.y} r={5 / k} fill="#d97706" stroke="#fff" strokeWidth={2 / k} />}
               {calib.a && calib.b && <><line x1={calib.a.x} y1={calib.a.y} x2={calib.b.x} y2={calib.b.y} stroke="#d97706" strokeWidth={2.5 / k} /><circle cx={calib.b.x} cy={calib.b.y} r={5 / k} fill="#d97706" stroke="#fff" strokeWidth={2 / k} /></>}
               {!calib.a && !calib.b && floor.calibration && <line x1={floor.calibration.a.x} y1={floor.calibration.a.y} x2={floor.calibration.b.x} y2={floor.calibration.b.y} stroke="#d97706" strokeWidth={1.5 / k} strokeDasharray={`${4 / k}`} opacity={0.7} />}
-              {show.devices && devs.map((d) => (
-                <DeviceGlyph key={d.id} d={d} k={k} selected={selected?.kind === 'device' && selected.id === d.id}
+              {show.devices && planLabels(devs, k).map(({ d, offset }) => (
+                <DeviceGlyph key={d.id} d={d} k={k} labelOffset={offset} selected={selected?.kind === 'device' && selected.id === d.id}
                   onPointerDown={(e) => {
                     if (tool !== 'select') return;
                     e.stopPropagation(); select({ kind: 'device', id: d.id });
@@ -268,9 +269,11 @@ function AddFloor({ onClose }: { onClose: () => void }) {
   );
 }
 
-function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, reload }: { floor: Floor; calib: { a: Pt | null; b: Pt | null }; meters: number | null; setMeters: (n: number | null) => void; applyCalibration: () => void; reload: () => Promise<void> }) {
+function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, reload }: { floor: Floor; calib: { a: Pt | null; b: Pt | null }; meters: number | null; setMeters: (n: number | null) => void; applyCalibration: (reference: string) => void; reload: () => Promise<void> }) {
   const bundle = useStore((s) => s.bundle)!;
   const updateFloor = useStore((s) => s.updateFloor);
+  const [reference, setReference] = useState('');
+  useEffect(() => setReference(''), [floor.id, calib.a]);
   const removeFloor = useStore((s) => s.removeFloor);
   const say = useStore((s) => s.say);
   const [busy, setBusy] = useState(false);
@@ -299,13 +302,15 @@ function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, rel
         </Field>
         <h4 style={{ margin: '12px 0 6px' }}>Scale</h4>
         {floor.pxPerM
-          ? <div className="notice pass">Calibrated: <strong>{fmt(floor.pxPerM, 2)}</strong> px per metre{floor.calibration && <> (from {fmt(floor.calibration.meters, 2)} m reference)</>}.</div>
+          ? <div className="notice info">Scale set: <strong>{fmt(floor.pxPerM, 2)}</strong> px per metre{floor.calibration && <> (from {fmt(floor.calibration.meters, 2)} m reference)</>}.</div>
           : <div className="notice">Not calibrated. Distances, areas, cable lengths and Wi-Fi radii are <strong>unknown</strong> until you set the scale: use <em>Set scale</em>, click two points on a known dimension, and enter the real distance.</div>}
         {calib.a && !calib.b && <div className="small muted">Point A set. Click the second point.</div>}
+        {floor.calibration && <div className="small">Scale reference · {floor.calibration.reference || 'unknown'}</div>}
+        {px != null && <Field label="Scale reference (record ID and date)"><input className="input" value={reference} maxLength={240} onChange={e=>setReference(e.target.value)}/></Field>}
         {px != null && (
           <div className="row" style={{ marginTop: 6 }}>
             <div style={{ flex: 1 }}><Field label={`Real distance between points (m) — ${fmt(px, 1)} px`}><NumInput value={meters} min={0.01} onChange={setMeters} /></Field></div>
-            <button className="btn primary" disabled={!meters} onClick={applyCalibration}>Apply</button>
+            <button className="btn primary" disabled={!meters} onClick={()=>applyCalibration(reference)}>Apply</button>
           </div>
         )}
         <h4 style={{ margin: '12px 0 6px' }}>Plan file</h4>
@@ -354,6 +359,16 @@ function AnnotationInspector({ id }: { id: string }) {
       <div className="head"><strong>{ANN_STYLE[a.kind].label}</strong></div>
       <div className="body">
         <Field label="Label"><input className="input" value={a.label} onChange={(e) => update('annotations', (xs) => xs.map((x) => (x.id === id ? { ...x, label: e.target.value } : x)))} /></Field>
+        {a.kind!=='restricted' && <Field label="Cable capacity (count)"><NumInput min={1} step={1} value={a.capacity} onChange={v=>update('annotations',xs=>xs.map(x=>x.id===id?{...x,capacity:v?Math.max(1,Math.round(v)):undefined}:x))}/></Field>}
+        {a.kind==='riser' && <Field label="Shaft ID · same on each level"><input className="input" maxLength={64} value={a.shaft??''} onChange={e=>update('annotations',xs=>xs.map(x=>x.id===id?{...x,shaft:e.target.value}:x))}/></Field>}
+        <Field label="Site record (ID and date)"><input className="input" maxLength={240} value={a.reference??''} onChange={e=>update('annotations',xs=>xs.map(x=>x.id===id?{...x,reference:e.target.value}:x))}/></Field>
+        <details><summary>Plan coordinates (px)</summary>
+          {a.points.map((p,i)=><div className="row" key={i}>{(['x','y'] as const).map(axis=>
+            <Field key={axis} label={axis.toUpperCase()+' '+(i+1)}>
+              <NumInput value={p[axis]} onChange={v=>{ if(v!=null) update('annotations',xs=>xs.map(x=>x.id===id?
+                {...x,points:x.points.map((q,j)=>j===i?{...q,[axis]:v}:q)}:x)); }}/>
+            </Field>)}</div>)}
+        </details>
         <p className="muted small">{a.points.length} point{a.points.length === 1 ? '' : 's'}. {a.kind === 'tray' || a.kind === 'conduit' || a.kind === 'existing-route' ? 'Cable length estimates prefer these routes when they are close to a run.' : a.kind === 'riser' ? 'Used for inter-floor cable estimates.' : 'Equipment inside this area is flagged by validation.'}</p>
         <button className="btn danger" onClick={() => { update('annotations', (xs) => xs.filter((x) => x.id !== id)); select(null); }}>Delete</button>
       </div>

@@ -95,7 +95,7 @@ export interface Floor {
   /** canvas px per metre. null = not calibrated */
   pxPerM: number | null;
   scaleSource: 'calibrated' | null;
-  calibration: { a: Pt; b: Pt; meters: number } | null;
+  calibration: { reference?: string; a: Pt; b: Pt; meters: number } | null;
   floorHeightM: number;
   alignment: FloorAlignment;
 }
@@ -120,11 +120,12 @@ export interface Annotation {
   floorId: string;
   kind: AnnotationKind;
   label: string;
+  reference?: string; capacity?: number; shaft?: string;
   points: Pt[]; // restricted: polygon; tray/conduit/existing-route: polyline; riser: single point
 }
 
 // ---------- Catalog ----------
-export type ProductCategory = 'switch' | 'router' | 'firewall' | 'access-point' | 'server' | 'rack' | 'patch-panel' | 'cable' | 'fiber' | 'accessory';
+export type ProductCategory = 'controller' | 'ups' | 'switch' | 'router' | 'firewall' | 'access-point' | 'server' | 'rack' | 'patch-panel' | 'cable' | 'fiber' | 'accessory';
 export type PoeClass = 'none' | 'af' | 'at' | 'bt'; // 802.3af / at / bt
 export type PortRole = 'access' | 'uplink' | 'wan' | 'lan' | 'mgmt';
 export interface PortGroup {
@@ -135,6 +136,15 @@ export interface PortGroup {
   role: PortRole;
 }
 export interface ProductSpecs {
+  vlan?: boolean | null;
+  vpn?: boolean | null;
+  inspectionMbps?: number | null;
+  maxSessions?: number | null;
+  controllerRequired?: boolean | null;
+  controllerFamily?: string | null;
+  maxAps?: number | null;
+  outputW?: number | null;
+  outputVA?: number | null;
   portGroups?: PortGroup[];
   managed?: boolean | null;
   layer3?: boolean | null;
@@ -145,6 +155,7 @@ export interface ProductSpecs {
   rackU?: number | null; // height of the equipment
   totalU?: number | null; // for racks
   widthMm?: number | null;
+  weightKg?: number | null;
   depthMm?: number | null;
   heightMm?: number | null;
   powerW?: number | null; // max electrical power draw
@@ -163,6 +174,10 @@ export interface ProductPrice {
   verifiedOn: string; // ISO date
 }
 export interface Product {
+  description?: string;
+  specSource?: string | null;
+  availabilitySource?: string | null;
+  availabilityChecked?: string | null;
   id: string;
   manufacturer: string;
   model: string;
@@ -207,7 +222,7 @@ export interface Requirement {
 }
 
 // ---------- Design ----------
-export type DeviceType = 'internet' | 'router' | 'firewall' | 'switch' | 'access-point' | 'server' | 'patch-panel' | 'endpoint';
+export type DeviceType = 'controller' | 'ups' | 'internet' | 'router' | 'firewall' | 'switch' | 'access-point' | 'server' | 'patch-panel' | 'endpoint';
 export type EndpointKind = 'desktop' | 'laptop' | 'printer' | 'ip-camera' | 'voip-phone' | 'other';
 export interface Device {
   id: string;
@@ -250,6 +265,7 @@ export interface Connection {
   cableTypeSource: 'technician' | 'suggested';
   cableRationale: string;
   mediaPref: 'fiber' | 'copper' | null;
+  pathIds?: string[]; shaft?: string; routeProof?: string;
   lengthOverrideM: number | null; // technician-measured/entered length per cable
   purpose: ConnectionPurpose;
   status: 'planned' | 'existing' | 'installed';
@@ -267,7 +283,9 @@ export interface Rack {
   floorId: string | null;
   x: number;
   y: number;
-  items: { deviceId: string; uStart: number }[]; // uStart = lowest U occupied, 1 = bottom
+  reference?: string; positionKnown?: boolean;
+  clearanceMm?: number; maxKg?: number; supplyW?: number; coolingW?: number;
+  items: { face?: 'front' | 'rear'; deviceId: string; uStart: number }[]; // uStart = lowest U occupied, 1 = bottom
   origin: 'generated' | 'manual';
 }
 

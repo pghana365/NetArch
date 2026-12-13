@@ -4,6 +4,7 @@ import { matchesFloor } from './wifi.ts';
 import { reqBool, reqNumber, reqText } from './requirements.ts';
 import { allocatePorts, poeDraw, portsOf, toProductMap, type ProductMap } from './ports.ts';
 import { applyCableSuggestions } from './cabling.ts';
+import { projectCriteria } from './project-criteria.ts';
 import { recommend, type Criteria } from './matching.ts';
 import { autoPlaceRack, rackHeight } from './racks.ts';
 
@@ -78,18 +79,24 @@ export function generatePlan(inp: PlanInput): PlanOutput {
   };
 
   // ---- catalog criteria shared by user preferences
-  const prefMan = reqText(reqs, 'pref.manufacturer');
-  const excl = reqText(reqs, 'pref.exclude');
-  const prefReq = reqs.find((r) => r.key === 'pref.manufacturer' && r.status === 'accepted');
-  const maxPrice = reqNumber(reqs, 'budget.component-max');
-  const applyPrefs = (c: Criteria): Criteria => {
-    const pri: Criteria['priorities'] = { ...c.priorities };
-    if (prefMan) { c.manufacturers = prefMan.split(/[,;]/).map((x) => x.trim()).filter(Boolean); pri.manufacturers = prefReq?.priority === 'mandatory' ? 'mandatory' : 'preferred'; }
-    if (excl) { c.excludeManufacturers = excl.split(/[,;]/).map((x) => x.trim()).filter(Boolean); pri.excludeManufacturers = 'mandatory'; }
-    if (maxPrice) { c.maxPrice = maxPrice.value; c.currency = s.currency; pri.maxPrice = 'preferred'; }
-    return { ...c, priorities: pri };
+  const choose = (c: Criteria) => {
+    const options = catalog.filter(p => p.category === c.category);
+    const demoOnly = options.every(p => p.verification === 'demo');
+    const projectRules = projectCriteria(c.category, reqs, s, false);
+    if (c.category === 'access-point' && c.minClients) projectRules.minClients = c.minClients;
+    const criteria = { ...c, priorities: { ...c.priorities, ...projectRules.priorities } };
+    if (demoOnly) delete criteria.minClients;
+    for (const [key, value] of Object.entries(projectRules)) {
+      if (value == null || key === 'priorities') continue;
+      // Demo planning remains illustrative when there is no commercial catalog for this category.
+      if (demoOnly && !['manufacturers','excludeManufacturers','currency','maxPrice'].includes(key)) continue;
+      const old = c[key as keyof Criteria];
+      Object.assign(criteria, { [key]: typeof old === 'number' && typeof value === 'number' && key.startsWith('min') ? Math.max(old, value) : value });
+      if (['wifiStandard','minUplinks','minUplinkSpeedMbps','rackMountable'].includes(key))
+        criteria.priorities[key as keyof Criteria] = 'mandatory';
+    }
+    return recommend(options, criteria, demoOnly);
   };
-  const choose = (c: Criteria) => recommend(catalog, applyPrefs(c));
 
   // ---- endpoint demand
   const nF = floors.length;
@@ -187,7 +194,8 @@ export function generatePlan(inp: PlanInput): PlanOutput {
   }
 
   // ---- build devices per floor
-  const apProd = choose({ category: 'access-point', priorities: { wifiStandard: 'preferred', poe: 'off' }, wifiStandard: 'Wi-Fi 5' });
+  const peakClients = clientsPerFloor && Math.max(...clientsPerFloor.map((n, i) => Math.ceil(n / Math.max(1, apCounts[i]))));
+  const apProd = choose({ category: 'access-point', minClients: peakClients || undefined, priorities: { wifiStandard: 'preferred', poe: 'off' }, wifiStandard: 'Wi-Fi 5' });
   const apProduct = apProd.picks.overall.match?.product ?? null;
   if (wifiWanted && !apProduct) report.missing.push('No access-point product in the catalog meets the requirements; APs were added without a model.');
 
@@ -216,7 +224,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
         const c = k % cols, r = Math.floor(k / cols);
         const pos = hasSurvey ? centreOf(f) : { x: box.x + ((c + 0.5) / cols) * box.w, y: box.y + ((r + 0.5) / rowsN) * box.h };
         const d = withProduct(mk({
-          name: nextName('AP'), type: 'access-point', floorId: f.id, x: round(pos.x + (hasSurvey ? k * 20 : 0), 0), y: round(pos.y, 0), poePowered: true,
+          name: nextName('AP'), type: 'access-point', floorId: f.id, x: round(pos.x + (hasSurvey ? k * 20 : 0), 0), y: round(pos.y, 0), poePowered: apProduct?.specs.poeRequires !== 'none',
           quantitySource: apFixed?.kind === 'fixed' ? 'fixed' : 'calculated', notes: hasSurvey ? 'Placeholder only. Review survey recommendations before positioning.' : 'PROPOSED position from a uniform grid — not a verified placement. Verify with a Wi-Fi survey.',
         }), apProduct, 'No catalog product selected');
         apDevs.push(d);
@@ -275,11 +283,12 @@ export function generatePlan(inp: PlanInput): PlanOutput {
     const raw = L.poePorts + L.plainPorts;
     if (!raw) return { L, n: 0, prod: null as Product | null, perUnit: 0 };
     const needPoe = L.poePorts > 0;
-    const rec = choose({ category: 'switch', managed: true, minUplinks: 1, rackMountable: true, poe: needPoe || undefined, minPortSpeedMbps: 1000, priorities: { rackMountable: 'preferred', minUplinks: 'mandatory' } });
+    const rec = choose({ category: 'switch', managed: true, minUplinks: 1, rackMountable: true, poe: needPoe || undefined, unknownLoad: !!L.unknownPoe, minAccessPorts: 1,
+      minPoeClass: needPoe && apProduct?.specs.poeRequires && apDevs.some(d => d.floorId === L.f.id) ? apProduct.specs.poeRequires : undefined, minPortSpeedMbps: 1000, priorities: { rackMountable: 'preferred', minUplinks: 'mandatory' } });
     const need = Math.ceil(raw * (1 + spare));
     // choose the candidate needing the fewest units, then the fewest idle ports
     const cands = rec.qualified.map((m) => {
-      const ap = m.product.specs.portGroups!.filter((g) => g.role === 'access').reduce((a, g) => a + g.count, 0);
+      const ap = m.product.specs.portGroups!.filter(g => g.role === 'access' && g.media === 'copper' && g.speedMbps >= 1000).reduce((a, g) => a + g.count, 0);
       const poeP = m.product.specs.portGroups!.filter((g) => g.role === 'access' && g.poe !== 'none').reduce((a, g) => a + g.count, 0);
       const bud = m.product.specs.poeBudgetW;
       const nPorts = Math.ceil(need / ap);
@@ -287,7 +296,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
       const nW = needPoe && bud && L.poeW ? Math.ceil(L.poeW / bud) : 0;
       const n = Math.max(nPorts, nPoe, nW, 1);
       return { m, n, idle: n * ap - need, ap };
-    }).sort((a, b) => a.n - b.n || a.idle - b.idle || b.m.score - a.m.score);
+    }).filter(candidate => candidate.ap > 0).sort((a, b) => a.n - b.n || a.idle - b.idle || b.m.score - a.m.score);
     const best = cands[0];
     report.calculations.push({
       label: `Access switches — ${L.f.name}`, value: best ? String(best.n) : '?', kind: 'calculated',
@@ -449,7 +458,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
   const gearByFloor = new Map<string, Device[]>();
   for (const d of devices.filter((x) => ['switch', 'router', 'firewall'].includes(x.type))) gearByFloor.set(d.floorId!, [...(gearByFloor.get(d.floorId!) ?? []), d]);
   const rackFloors = [...gearByFloor.keys()].sort((a, b) => gearByFloor.get(b)!.length - gearByFloor.get(a)!.length);
-  const ppProd = recommend(catalog, { category: 'patch-panel', rackMountable: true, priorities: {} }).picks.overall.match?.product ?? null;
+  const ppProd = choose({ category: 'patch-panel', rackMountable: true, priorities: {} }).picks.overall.match?.product ?? null;
   const patchDevs: Device[] = [];
   let rackTargets = rackFloors;
   if (rackFixed?.kind === 'fixed') {
@@ -480,7 +489,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
     const rprod = [...rrec.qualified].sort((a, b) => (a.product.specs.totalU ?? 99) - (b.product.specs.totalU ?? 99))[0]?.product ?? null;
     const totalU = rprod?.specs.totalU ?? s.defaultRackU;
     const rk: Rack = {
-      id: uid(), projectId: project.id, name: `Rack-${String(idx + 1).padStart(2, '0')}`, productId: rprod?.id ?? null, totalU, widthMm: rprod?.specs.widthMm ?? 600, depthMm: rprod?.specs.depthMm ?? 1000,
+      id: uid(), projectId: project.id, name: `Rack-${String(idx + 1).padStart(2, '0')}`, productId: rprod?.id ?? null, totalU, widthMm: rprod?.specs.widthMm ?? 0, depthMm: rprod?.specs.depthMm ?? 0,
       floorId: f.id, ...place(f, 12, eqPoint(f)), items: [], origin: 'generated',
     };
     const res = autoPlaceRack(rk, [...mine, ...pps], products);
@@ -493,7 +502,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
   // ---- ports, cabling
   const alloc = allocatePorts(devices, conns, products);
   for (const iss of alloc.issues) report.conflicts.push(iss.message);
-  const finalConns = applyCableSuggestions(alloc.connections, devices, floors, inp.annotations, products, s);
+  const finalConns = applyCableSuggestions(alloc.connections, devices, floors, inp.annotations, products, s, {rooms,racks});
 
   report.assumptions.push('Equipment positions are proposals (grid / room centres). Move them to real installation points; cable length estimates depend on it.');
   report.assumptions.push('Generated designs are NOT validated engineering approval. A physical Wi-Fi survey and site verification are required.');

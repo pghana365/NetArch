@@ -1,4 +1,4 @@
-import type { LogicalNetwork } from './types.ts';
+import type { Device, LogicalNetwork } from './types.ts';
 
 export interface Cidr { base: number; prefix: number; size: number }
 const ipToInt = (s: string): number | null => {
@@ -23,6 +23,10 @@ export function gatewayInside(subnet: string, gw: string) {
   return g >= c.base && g < c.base + c.size;
 }
 export const usableHosts = (c: Cidr) => (c.prefix >= 31 ? c.size : c.size - 2);
+
+export function assignedHosts(n: LogicalNetwork, devices: Device[]) {
+  return devices.reduce((sum, d) => sum + (d.networkIds.includes(n.id) ? d.quantity : 0), 0);
+}
 
 export interface NetIssue { networkId: string; level: 'fail' | 'warning'; message: string }
 export function checkNetworks(nets: LogicalNetwork[], hostsOf: (n: LogicalNetwork) => number): NetIssue[] {

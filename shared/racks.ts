@@ -1,3 +1,4 @@
+import { verifiedSpecs } from './evidence.ts';
 import type { Device, Rack } from './types.ts';
 import { specsOf, type ProductMap } from './ports.ts';
 
@@ -17,6 +18,11 @@ export interface RackItemView {
   uStart: number;
   heightU: number | null;
   fit: RackFit;
+  face: 'front' | 'rear';
+  depthMm?: number | null;
+  widthMm?: number | null;
+  weightKg?: number | null;
+  powerW?: number | null;
   overlaps: string[]; // device ids
   outOfRange: boolean;
 }
@@ -26,6 +32,9 @@ export interface RackSummary {
   usedU: number;
   freeU: number;
   items: RackItemView[];
+  weightKg: number | null;
+  powerW: number | null;
+  clearanceMm: number | null;
   hasProblems: boolean;
 }
 
@@ -33,7 +42,11 @@ export function rackSummary(rack: Rack, devices: Device[], products: ProductMap)
   const items: RackItemView[] = rack.items.map((it) => {
     const device = devices.find((d) => d.id === it.deviceId);
     const h = device ? rackHeight(device, products) : { u: null, fit: 'unknown-size' as RackFit };
-    return { deviceId: it.deviceId, device, uStart: it.uStart, heightU: h.u, fit: h.fit, overlaps: [], outOfRange: false };
+    const spec = device && specsOf(device,products);
+    const product = products.get(device?.productId ?? '');
+    const weightKg = product && verifiedSpecs(product) ? product.specs.weightKg : null;
+    return { face: it.face ?? 'front', depthMm: spec?.depthMm, widthMm: spec?.widthMm, weightKg,
+      powerW: spec?.powerW, deviceId: it.deviceId, device, uStart: it.uStart, heightU: h.u, fit: h.fit, overlaps: [], outOfRange: false };
   });
   for (const a of items) {
     const ah = a.heightU ?? 1;
@@ -44,8 +57,14 @@ export function rackSummary(rack: Rack, devices: Device[], products: ProductMap)
       if (a.uStart < b.uStart + bh && b.uStart < a.uStart + ah) a.overlaps.push(b.deviceId);
     }
   }
-  const usedU = items.reduce((s, i) => s + (i.heightU ?? 0), 0);
+  const occupied = new Set<number>();
+  for (const i of items) for (let u=i.uStart; u<i.uStart+(i.heightU ?? 0); u++)
+    if (u>=1 && u<=rack.totalU) occupied.add(u);
+  const usedU = occupied.size;
+  const total = (key: 'weightKg' | 'powerW') => items.every(i=>i[key]!=null) ? items.reduce((n,i)=>n+i[key]!,0) : null;
   return {
+    weightKg: total('weightKg'), powerW: total('powerW'),
+    clearanceMm: rack.depthMm && items.every(i=>i.depthMm) ? rack.depthMm-Math.max(0,...items.map(i=>i.depthMm!)) : null,
     rackId: rack.id, totalU: rack.totalU, usedU, freeU: rack.totalU - usedU, items,
     hasProblems: items.some((i) => i.overlaps.length || i.outOfRange || i.fit === 'not-rackmountable'),
   };
@@ -71,6 +90,11 @@ export function autoPlaceRack(rack: Rack, candidates: Device[], products: Produc
   for (const d of todo) {
     const h = rackHeight(d, products);
     if (h.u == null) { skipped.push({ device: d, reason: h.fit === 'not-rackmountable' ? 'not rack-mountable' : 'rack-unit height unknown' }); continue; }
+    const spec = specsOf(d,products);
+    if ((spec.depthMm && rack.depthMm && spec.depthMm+(rack.clearanceMm??0)>rack.depthMm) ||
+        (spec.widthMm && rack.widthMm && spec.widthMm>rack.widthMm)) {
+      skipped.push({device:d,reason:'enclosure or clearance exceeded'}); continue;
+    }
     let placed = false;
     for (let top = rack.totalU; top - h.u + 1 >= 1 && !placed; top--) {
       const start = top - h.u + 1;

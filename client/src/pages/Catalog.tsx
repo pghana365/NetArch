@@ -1,12 +1,18 @@
+import { floorAreaM2 } from '@shared/planner.ts';
 import { useMemo, useState } from 'react';
 import type { PoeClass, PortGroup, PortRole, Product, ProductCategory } from '@shared/types.ts';
 import { recommend, type Criteria, type MatchResult, type Priority } from '@shared/matching.ts';
 import { useStore } from '../store.ts';
 import { api } from '../api.ts';
 import { Badge, Card, Field, Modal, NumInput, confirmAction, fmt } from '../ui.tsx';
+import { projectCriteria } from '@shared/project-criteria.ts';
+import { checkedDate, statusOf, validLink } from '@shared/evidence.ts';
+import { nextName, newDevice, TYPE_CATEGORY } from '../shapes.tsx';
+import { uid, floorBounds } from '@shared/geometry.ts';
+import type { DeviceType } from '@shared/types.ts';
 import { specsSummary } from '@shared/cabling.ts';
 
-const CATEGORIES: ProductCategory[] = ['switch', 'router', 'firewall', 'access-point', 'server', 'rack', 'patch-panel', 'cable', 'fiber', 'accessory'];
+const CATEGORIES: ProductCategory[] = ['switch', 'router', 'firewall', 'access-point', 'server', 'controller', 'ups', 'rack', 'patch-panel', 'cable', 'fiber', 'accessory'];
 
 export function CatalogPage() {
   const [tab, setTab] = useState<'recommend' | 'catalog'>('recommend');
@@ -22,7 +28,15 @@ export function CatalogPage() {
 // ---------------------------------------------------------------- recommender
 type CritDef = { key: keyof Criteria; label: string; kind: 'num' | 'bool' | 'text'; unit?: string; cats: ProductCategory[]; init: number | boolean | string };
 const CRIT: CritDef[] = [
-  { key: 'minPorts', label: 'Total ports', kind: 'num', cats: ['switch'], init: 24 },
+  { key: 'vlan', label: 'VLAN support', kind: 'bool', cats: ['switch'], init: true },
+  { key: 'vpn', label: 'VPN support', kind: 'bool', cats: ['firewall'], init: true },
+  { key: 'minSessions', label: 'Sessions', kind: 'num', cats: ['firewall'], init: 0 },
+  { key: 'minInspectionMbps', label: 'Inspection Mbps', kind: 'num', cats: ['firewall'], init: 0 },
+  { key: 'minClients', label: 'Clients per AP', kind: 'num', cats: ['access-point'], init: 0 },
+  { key: 'minAps', label: 'AP capacity', kind: 'num', cats: ['controller'], init: 0 },
+  { key: 'minOutputW', label: 'Output watts', kind: 'num', cats: ['ups'], init: 0 },
+  { key: 'minPoeClass', label: 'PoE standard', kind: 'text', cats: ['switch'], init: 'af' },
+  { key: 'minPorts', label: 'Total ports', kind: 'num', cats: ['switch','router','firewall'], init: 24 },
   { key: 'minAccessPorts', label: 'Access ports', kind: 'num', cats: ['switch', 'router'], init: 24 },
   { key: 'minPortSpeedMbps', label: 'Access port speed', kind: 'num', unit: 'Mbps', cats: ['switch', 'router'], init: 1000 },
   { key: 'poe', label: 'PoE support', kind: 'bool', cats: ['switch'], init: true },
@@ -43,27 +57,31 @@ const CRIT: CritDef[] = [
 
 function Recommender() {
   const catalog = useStore((s) => s.catalog);
-  const currency = useStore((s) => s.bundle?.project.settings.currency) ?? 'INR';
+  const bundle = useStore(s => s.bundle)!;
   const [cat, setCat] = useState<ProductCategory>('switch');
   const [state, setState] = useState<Record<string, { on: boolean; value: number | boolean | string; pri: Priority }>>({});
   const defs = CRIT.filter((c) => c.cats.includes(cat));
+  const project = useMemo(() => projectCriteria(cat, bundle.requirements, bundle.project.settings, true,
+    bundle.floors.reduce((sum, floor) => sum + Math.ceil((floorAreaM2(floor, bundle.rooms).m2 ?? 0) / bundle.project.settings.apCoverageAreaM2), 0)), [cat, bundle]);
   const rec = useMemo(() => {
-    const c: Criteria = { category: cat, priorities: {}, currency };
+    const c: Criteria = { ...project, priorities: { ...project.priorities } };
     for (const d of defs) {
       const s = state[d.key];
-      if (!s?.on) continue;
+      if (!s?.on || project[d.key] != null) continue;
       (c as unknown as Record<string, unknown>)[d.key] = s.value;
       c.priorities[d.key] = s.pri;
     }
     return recommend(catalog.filter((p) => p.category === cat), c);
-  }, [catalog, cat, state, currency]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [catalog, cat, state, project]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = (k: string, d: CritDef, p: Partial<{ on: boolean; value: number | boolean | string; pri: Priority }>) => setState((s) => ({ ...s, [k]: { ...({ on: false, value: d.init, pri: 'mandatory' } as { on: boolean; value: number | boolean | string; pri: Priority }), ...s[k], ...p } }));
 
   return (
     <div className="grid2" style={{ gridTemplateColumns: '340px 1fr', alignItems: 'start', gap: 12 }}>
       <Card title="Criteria">
         <Field label="Equipment category"><select className="input" value={cat} onChange={(e) => setCat(e.target.value as ProductCategory)}>{CATEGORIES.filter((c) => !['cable', 'fiber', 'accessory'].includes(c)).map((c) => <option key={c}>{c}</option>)}</select></Field>
+        <div className="notice info small">Accepted requirements apply automatically. Switch results size one unit with expansion headroom. Design generation can split loads across switches. AP sizing assumes {bundle.project.settings.clientsPerAp} clients and {bundle.project.settings.apCoverageAreaM2} m² per AP. Unscaled floors contribute no area estimate. Confirm with a survey.</div>
         {defs.map((d) => {
+          if (project[d.key] != null) return <div className="row small" key={d.key} style={{ marginBottom: 6 }}><strong>{d.label}</strong> {String(project[d.key])} {d.unit} · project</div>;
           const s = state[d.key] ?? { on: false, value: d.init, pri: 'mandatory' as Priority };
           return (
             <div key={d.key} className="row" style={{ marginBottom: 6 }}>
@@ -71,14 +89,14 @@ function Recommender() {
               <div style={{ width: 90 }}>
                 {d.kind === 'num' ? <NumInput value={s.value as number} min={0} onChange={(v) => v != null && set(d.key, d, { value: v })} />
                   : d.kind === 'bool' ? <select className="input" value={String(s.value)} onChange={(e) => set(d.key, d, { value: e.target.value === 'true' })}><option value="true">yes</option><option value="false">no</option></select>
-                  : <select className="input" value={String(s.value)} onChange={(e) => set(d.key, d, { value: e.target.value })}>{['Wi-Fi 4', 'Wi-Fi 5', 'Wi-Fi 6', 'Wi-Fi 6E', 'Wi-Fi 7'].map((w) => <option key={w}>{w}</option>)}</select>}
+                  : <select className="input" value={String(s.value)} onChange={(e) => set(d.key, d, { value: e.target.value })}>{(d.key === 'minPoeClass' ? ['af','at','bt'] : ['Wi-Fi 4', 'Wi-Fi 5', 'Wi-Fi 6', 'Wi-Fi 6E', 'Wi-Fi 7']).map((w) => <option key={w}>{w}</option>)}</select>}
               </div>
               <span className="muted small" style={{ width: 36 }}>{d.unit}</span>
               <select className="input" style={{ width: 92 }} disabled={!s.on} value={s.pri} onChange={(e) => set(d.key, d, { pri: e.target.value as Priority })} aria-label={`${d.label} priority`}><option value="mandatory">Must</option><option value="preferred">Prefer</option></select>
             </div>
           );
         })}
-        <p className="faint small">Only criteria you tick are evaluated. A product with an unrecorded value is shown as <em>unconfirmed</em>, never as a pass.</p>
+        <p className="faint small">Tick additional criteria to refine project requirements. A product with an unrecorded value is shown as <em>unconfirmed</em>, never as a pass.</p>
       </Card>
 
       <div>
@@ -92,7 +110,7 @@ function Recommender() {
             </div>
           ))}
         </div>
-        <Results title="Qualified" list={rec.qualified} />
+        <Results title="Meets recorded criteria" list={rec.qualified} />
         {rec.unconfirmed.length > 0 && <Results title="Unconfirmed (missing data)" list={rec.unconfirmed} />}
         {rec.rejected.length > 0 && <Results title="Rejected" list={rec.rejected} rejected />}
       </div>
@@ -108,7 +126,7 @@ function Results({ title, list, rejected }: { title: string; list: MatchResult[]
           <thead><tr><th>Product</th><th>Specifications</th><th>Price</th><th>Criteria</th></tr></thead>
           <tbody>{list.map((m) => (
             <tr key={m.product.id}>
-              <td><strong>{m.product.manufacturer} {m.product.model}</strong><div className="small"><Badge kind={m.product.verification === 'demo' ? 'demo' : m.product.verification}>{m.product.verification === 'demo' ? 'demo profile' : m.product.verification}</Badge></div></td>
+              <td><strong>{m.product.manufacturer} {m.product.model}</strong><div className="small"><Badge kind={statusOf(m.product)}>{m.product.verification === 'demo' ? 'demo profile' : statusOf(m.product)}</Badge></div></td>
               <td className="small">{specsSummary(m.product)}</td>
               <td>{m.product.price ? <>{m.product.price.currency} {fmt(m.product.price.amount, 2)}<div className="faint small">{m.product.price.sourceType}, {m.product.price.verifiedOn}</div></> : <span className="muted">no price</span>}</td>
               <td className="small">{m.results.length === 0 ? <span className="muted">no criteria</span> : m.results.map((r) => <div key={r.key}><span className={`badge ${r.result === 'pass' ? 'pass' : r.result === 'fail' ? 'fail' : 'unv'}`}>{r.result}</span> {r.label}: {r.actual} <span className="faint">(needs {r.required}{r.priority === 'preferred' ? ', preferred' : ''})</span></div>)}{rejected && m.disqualifiedBy.length > 0 && null}</td>
@@ -125,14 +143,64 @@ const blankProduct = (): Product => ({
   availability: 'unknown', warranty: null, lastVerified: null, verification: 'unverified', notes: '',
 });
 
+function Evidence({ product: p }: { product: Product }) {
+  const links = [['Manufacturer', p.officialUrl], ['Datasheet', p.datasheetUrl], ['Specifications', p.specSource]] as const;
+  return <>
+    <div>{p.description}</div>
+    <div>{statusOf(p)} · {p.lastVerified ?? 'Date unknown'}</div>
+    {links.map(([label, url]) => validLink(url) && <a key={label} href={url!} target="_blank" rel="noreferrer">{label} </a>)}
+    <div>Stock: {p.availabilitySource && checkedDate(p.availabilityChecked) ? p.availability + ' · ' + p.availabilitySource + ' · ' + p.availabilityChecked : 'unknown'}</div>
+    <div>{p.compatibility}</div>
+  </>;
+}
+
+function Comparison({ products }: { products: Product[] }) {
+  const keys = new Set(products.flatMap(p => Object.keys(p.specs))) as Set<keyof Product['specs']>;
+  return <Card title="Selected products">
+    <div className="tablewrap"><table className="t"><thead><tr><th>Field</th>{products.map(p => <th key={p.id}>{p.manufacturer} {p.model} · {p.sku || 'SKU unknown'}</th>)}</tr></thead>
+      <tbody>
+        <tr><th>Evidence</th>{products.map(p => <td key={p.id}><Evidence product={p} /></td>)}</tr>
+        <tr><th>Price</th>{products.map(p => <td key={p.id}>{p.price ? `${p.price.amount} ${p.price.currency} · ${p.price.sourceType} · ${p.price.source} · ${p.price.verifiedOn}` : 'Unknown'}</td>)}</tr>
+        {[...keys].map(key => <tr key={key}><th>{key.replace(/([A-Z])/g, ' $1')}</th>{products.map(p => <td key={p.id}>{key === 'portGroups'
+          ? p.specs.portGroups?.length ? p.specs.portGroups.map((g, i) => <div key={i}>{g.count} × {g.media} {g.speedMbps} Mbps · {g.role} · PoE {g.poe}</div>) : 'Unknown'
+          : String(p.specs[key] ?? 'Unknown')}</td>)}</tr>)}
+      </tbody></table></div>
+  </Card>;
+}
+
 function CatalogTable() {
+  const bundle = useStore(s => s.bundle)!;
+  const update = useStore(s => s.update);
+  const floorId = useStore(s => s.floorId);
+  const [manufacturer, setManufacturer] = useState('');
+  const [family, setFamily] = useState('');
+  const [selected, select] = useState<string[]>([]);
+  const addProduct = (p: Product) => {
+    const floor = bundle.floors.find(f => f.id === floorId) ?? bundle.floors[0];
+    const box = floor && floorBounds(floor);
+    const pos = { floorId: floor?.id ?? null, x: box ? box.x + box.w / 2 : 0, y: box ? box.y + box.h / 2 : 0 };
+    if (p.category === 'rack') {
+      const { totalU, widthMm, depthMm } = p.specs;
+      if (!totalU || !widthMm || !depthMm) return say('Record rack U, width and depth first.', true);
+      update('racks', racks => [...racks, { ...pos, id: uid(), projectId: bundle.project.id, name: 'Rack-' + (racks.length + 1), productId: p.id, totalU, widthMm, depthMm, items: [], origin: 'manual' }]);
+    } else {
+      const type = (Object.keys(TYPE_CATEGORY) as DeviceType[]).find(t => TYPE_CATEGORY[t] === p.category);
+      if (!type) return;
+      update('devices', devices => [...devices, newDevice(bundle.project.id, type, nextName(devices, type), pos.floorId, pos.x, pos.y, {
+        productId: p.id, manufacturer: p.manufacturer, model: p.model, sku: p.sku,
+        poePowered: type === 'access-point' ? p.specs.poeRequires !== 'none' : !!p.specs.poeDrawW,
+      })]);
+    }
+    say(`Added ${p.model} · ${statusOf(p)}. Review placement and connections.`);
+  };
   const catalog = useStore((s) => s.catalog);
   const loadCatalog = useStore((s) => s.loadCatalog);
   const say = useStore((s) => s.say);
   const [filter, setFilter] = useState('');
   const [cat, setCat] = useState<'all' | ProductCategory>('all');
   const [edit, setEdit] = useState<Product | null>(null);
-  const rows = catalog.filter((p) => (cat === 'all' || p.category === cat) && `${p.manufacturer} ${p.model} ${p.sku}`.toLowerCase().includes(filter.toLowerCase()));
+  const rows = catalog.filter((p) => (!manufacturer || p.manufacturer === manufacturer) &&
+    (!family || (p.category === 'switch' && (family === 'managed' ? p.specs.managed : p.specs.portGroups?.some(g => g.poe !== 'none')))) && (cat === 'all' || p.category === cat) && `${p.manufacturer} ${p.model} ${p.sku}`.toLowerCase().includes(filter.toLowerCase()));
 
   const importFile = async (f: File) => {
     try { const r = await api.importCatalog(JSON.parse(await f.text())); await loadCatalog(); say(`Imported ${r.imported} products`); } catch (e) { say((e as Error).message, true); }
@@ -144,10 +212,16 @@ function CatalogTable() {
 
   return (
     <>
-      <div className="notice info">Specifications and prices are only as good as what you enter. <strong>Demo profiles</strong> are generic illustrations. Mark a product <em>verified</em> only after checking it against the manufacturer’s datasheet (the server requires an official URL and verification date), and record the source of every price.</div>
+      <div className="notice info">Specifications and prices are only as good as what you enter. <strong>Demo profiles</strong> are generic illustrations. Mark a product <em>verified</em> only after checking it against the manufacturer’s datasheet (record SKU, official page, datasheet, specification source and date). Verification is a technician declaration, and record the source of every price.</div>
       <div className="row wrap" style={{ marginBottom: 8 }}>
         <input className="input" style={{ width: 240 }} placeholder="Search manufacturer, model, SKU" value={filter} onChange={(e) => setFilter(e.target.value)} aria-label="Search catalog" />
-        <select className="input" style={{ width: 150 }} value={cat} onChange={(e) => setCat(e.target.value as 'all' | ProductCategory)}><option value="all">All categories</option>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select>
+        <select className="input" style={{ width: 150 }} value={cat} aria-label="Category filter" onChange={(e) => { setFamily(''); setCat(e.target.value as 'all' | ProductCategory); }}><option value="all">All categories</option>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select>
+        <select aria-label="Manufacturer filter" className="input" style={{ width: 170 }} value={manufacturer} onChange={e => setManufacturer(e.target.value)}>
+          <option value="">All manufacturers</option>{[...new Set(catalog.map(p => p.manufacturer))].sort().map(m => <option key={m}>{m}</option>)}
+        </select>
+        <select aria-label="Switch capability" className="input" style={{ width: 160 }} value={family} onChange={e => { setFamily(e.target.value); if (e.target.value) setCat('switch'); }}>
+          <option value="">Any capability</option><option value="managed">Managed switches</option><option value="poe">PoE switches</option>
+        </select>
         <span className="muted small">{rows.length} of {catalog.length}</span>
         <span className="right row">
           <label className="btn">Import JSON<input type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) void importFile(f); }} /></label>
@@ -155,15 +229,17 @@ function CatalogTable() {
           <button className="btn primary" onClick={() => setEdit(blankProduct())}>Add product</button>
         </span>
       </div>
+      {selected.length > 0 && <Comparison products={catalog.filter(p => selected.includes(p.id))} />}
       <div className="tablewrap" style={{ maxHeight: 'none' }}><table className="t">
-        <thead><tr><th>Manufacturer / model</th><th>Category</th><th>Specifications</th><th>Price</th><th>Status</th><th /></tr></thead>
+        <thead><tr><th>Compare</th><th>Manufacturer / model</th><th>Category</th><th>Specifications</th><th>Price</th><th>Status</th><th /></tr></thead>
         <tbody>{rows.map((p) => (
           <tr key={p.id} className="clickable" onClick={() => setEdit(p)}>
+            <td onClick={e => e.stopPropagation()}><input type="checkbox" aria-label={`Compare ${p.model}`} checked={selected.includes(p.id)} onChange={e => select(e.target.checked ? [...selected, p.id] : selected.filter(id => id !== p.id))} /></td>
             <td><strong>{p.manufacturer}</strong> {p.model}<div className="faint small mono">{p.sku}</div></td>
-            <td>{p.category}</td><td className="small">{specsSummary(p)}</td>
-            <td>{p.price ? `${p.price.currency} ${fmt(p.price.amount, 2)}` : <span className="muted">—</span>}</td>
-            <td><Badge kind={p.verification === 'demo' ? 'demo' : p.verification}>{p.verification === 'demo' ? 'demo profile' : p.verification}</Badge></td>
-            <td><button className="btn sm danger" onClick={async (e) => { e.stopPropagation(); if (!confirmAction(`Delete ${p.manufacturer} ${p.model}?`)) return; await api.deleteProduct(p.id); await loadCatalog(); }}>Delete</button></td>
+            <td>{p.category}</td><td className="small">{specsSummary(p)}<details onClick={e => e.stopPropagation()}><summary>Sources</summary><Evidence product={p} /></details></td>
+            <td>{p.price ? `${p.price.currency} ${fmt(p.price.amount, 2)} · ${p.price.sourceType} · ${p.price.source} · ${p.price.verifiedOn}` : <span className="muted">—</span>}</td>
+            <td><Badge kind={statusOf(p)}>{p.verification === 'demo' ? 'demo profile' : statusOf(p)}</Badge></td>
+            <td>{!['cable','fiber','accessory'].includes(p.category) && <button className="btn sm" onClick={e => { e.stopPropagation(); addProduct(p); }}>Add to project</button>} <button className="btn sm danger" onClick={async (e) => { e.stopPropagation(); if (!confirmAction(`Delete ${p.manufacturer} ${p.model}?`)) return; await api.deleteProduct(p.id); await loadCatalog(); }}>Delete</button></td>
           </tr>))}</tbody>
       </table></div>
       {edit && <ProductEditor product={edit} onClose={() => setEdit(null)} />}
@@ -187,9 +263,9 @@ function ProductEditor({ product, onClose }: { product: Product; onClose: () => 
 
   const save = async () => {
     setBusy(true);
-    try { await api.saveProduct({ ...p, id: p.id }); await loadCatalog(); say('Product saved'); onClose(); } catch (e) { say((e as Error).message, true); } finally { setBusy(false); }
+    try { await api.saveProduct({ ...p, specs: { ...sp, wifiBands: sp.wifiBands?.filter(Boolean) } }); await loadCatalog(); say('Product saved'); onClose(); } catch (e) { say((e as Error).message, true); } finally { setBusy(false); }
   };
-  const priced = p.price ?? { amount: 0, currency: 'INR', source: '', sourceType: 'quote' as const, verifiedOn: new Date().toISOString().slice(0, 10) };
+  const priced = p.price ?? { amount: 0, currency: 'INR', source: '', sourceType: 'quote' as const, verifiedOn: '' };
   const numSpec = (label: string, key: keyof Product['specs'], unit?: string) => (
     <Field label={unit ? `${label} (${unit})` : label}><NumInput value={sp[key] as number | null | undefined} min={0} onChange={(v) => setSpec({ [key]: v } as Partial<Product['specs']>)} /></Field>
   );
@@ -201,6 +277,10 @@ function ProductEditor({ product, onClose }: { product: Product; onClose: () => 
         <Field label="Model"><input className="input" value={p.model} onChange={(e) => setP({ ...p, model: e.target.value })} /></Field>
         <Field label="SKU / part number"><input className="input" value={p.sku} onChange={(e) => setP({ ...p, sku: e.target.value })} /></Field>
         <Field label="Category"><select className="input" value={p.category} onChange={(e) => setP({ ...p, category: e.target.value as ProductCategory })}>{CATEGORIES.map((c) => <option key={c}>{c}</option>)}</select></Field>
+        <Field label="Description"><input className="input" value={p.description ?? ''} onChange={e => setP({ ...p, description: e.target.value })} /></Field>
+        <Field label="Specification source URL"><input className="input" value={p.specSource ?? ''} onChange={e => setP({ ...p, specSource: text(e.target.value) })} /></Field>
+        <Field label="Availability source"><input className="input" value={p.availabilitySource ?? ''} onChange={e => setP({ ...p, availabilitySource: e.target.value })} /></Field>
+        <Field label="Stock checked on"><input className="input" type="date" value={p.availabilityChecked ?? ''} onChange={e => setP({ ...p, availabilityChecked: text(e.target.value) })} /></Field>
         <Field label="Official product URL"><input className="input" value={p.officialUrl ?? ''} placeholder="https://" onChange={(e) => setP({ ...p, officialUrl: text(e.target.value) })} /></Field>
         <Field label="Datasheet URL"><input className="input" value={p.datasheetUrl ?? ''} placeholder="https://" onChange={(e) => setP({ ...p, datasheetUrl: text(e.target.value) })} /></Field>
       </div>
@@ -209,7 +289,12 @@ function ProductEditor({ product, onClose }: { product: Product; onClose: () => 
         {numSpec('PoE budget', 'poeBudgetW', 'W')}{numSpec('Switching capacity', 'switchingCapacityGbps', 'Gbps')}{numSpec('Throughput', 'throughputMbps', 'Mbps')}
         {numSpec('Rack height', 'rackU', 'U')}{numSpec('Rack capacity', 'totalU', 'U')}{numSpec('Max power draw', 'powerW', 'W')}
         {numSpec('PoE draw (as PD)', 'poeDrawW', 'W')}{numSpec('Max clients', 'maxClients')}{numSpec('Width', 'widthMm', 'mm')}
-        {numSpec('Depth', 'depthMm', 'mm')}{numSpec('Height', 'heightMm', 'mm')}{numSpec('Patch ports', 'patchPorts')}
+        {numSpec('Weight', 'weightKg', 'kg')}{numSpec('Depth', 'depthMm', 'mm')}{numSpec('Height', 'heightMm', 'mm')}{numSpec('Patch ports', 'patchPorts')}
+        {numSpec('Inspection', 'inspectionMbps', 'Mbps')}{numSpec('Concurrent sessions', 'maxSessions')}{numSpec('Managed AP limit', 'maxAps')}
+        {numSpec('UPS output', 'outputW', 'W')}{numSpec('UPS rating', 'outputVA', 'VA')}
+        <Field label="Bands (GHz, comma separated)"><input className="input" value={sp.wifiBands?.join(',') ?? ''} onChange={e => setSpec({ wifiBands: e.target.value.split(',').map(v => v.trim()) })} /></Field>
+        <Field label="Controller family"><input className="input" value={sp.controllerFamily ?? ''} onChange={e => setSpec({ controllerFamily: e.target.value })} /></Field>
+        {(['vlan','vpn','controllerRequired'] as const).map(key => <Field key={key} label={key === 'controllerRequired' ? 'Controller required' : key.toUpperCase()}><select className="input" value={sp[key] == null ? '' : String(sp[key])} onChange={e => setSpec({ [key]: e.target.value === '' ? null : e.target.value === 'true' })}><option value="">Unknown</option><option value="true">Yes</option><option value="false">No</option></select></Field>)}
         <Field label="Managed"><select className="input" value={sp.managed == null ? '' : String(sp.managed)} onChange={(e) => setSpec({ managed: e.target.value === '' ? null : e.target.value === 'true' })}><option value="">unknown</option><option value="true">yes</option><option value="false">no</option></select></Field>
         <Field label="Layer 3"><select className="input" value={sp.layer3 == null ? '' : String(sp.layer3)} onChange={(e) => setSpec({ layer3: e.target.value === '' ? null : e.target.value === 'true' })}><option value="">unknown</option><option value="true">yes</option><option value="false">no</option></select></Field>
         <Field label="Rack-mountable"><select className="input" value={sp.rackMountable == null ? '' : String(sp.rackMountable)} onChange={(e) => setSpec({ rackMountable: e.target.value === '' ? null : e.target.value === 'true' })}><option value="">unknown</option><option value="true">yes</option><option value="false">no</option></select></Field>

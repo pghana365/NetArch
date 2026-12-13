@@ -61,7 +61,8 @@ export function DeviceInspector({ id }: { id: string }) {
           <Field label={`Product (${TYPE_LABEL[d.type].toLowerCase()})`} hint={options.length ? undefined : 'No matching products in the catalog. Add one on the Catalog page.'}>
             <select className="input" value={d.productId ?? ''} onChange={(e) => {
               const p = catalog.find((x) => x.id === e.target.value);
-              patch(p ? { productId: p.id, manufacturer: p.manufacturer, model: p.model, sku: p.sku } : { productId: null, manufacturer: '', model: '', sku: '' });
+              patch(p ? { productId: p.id, manufacturer: p.manufacturer, model: p.model, sku: p.sku,
+                poePowered: d.type === 'access-point' ? p.specs.poeRequires !== 'none' : d.poePowered } : { productId: null, manufacturer: '', model: '', sku: '' });
             }}>
               <option value="">— none selected —</option>
               {options.map((p) => <option key={p.id} value={p.id}>{productLabel(p)}</option>)}

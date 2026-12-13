@@ -168,6 +168,50 @@ describe('survey import', () => {
 });
 
 describe('catalog verification rules', () => {
+  it('round-trips controller and UPS evidence and renders selected hardware in the PDF', async () => {
+    // Isolated test records with reserved URLs. No commercial product claims.
+    const b = await newProject('Evidence regression');
+    const pid = b.project.id;
+    const devices = [];
+    for (const category of ['controller', 'ups']) {
+      const fixture = { manufacturer: 'TEST ONLY', model: category, sku: 'QA-' + category, category,
+        description: 'Isolated test only', specSource: 'https://test.invalid/spec',
+        officialUrl: 'https://test.invalid/item', datasheetUrl: 'https://test.invalid/sheet',
+        specs: category === 'ups' ? { outputVA: 2, outputW: 1 } : { maxAps: 1, controllerFamily: 'fixture' },
+        availability: 'unknown', lastVerified: '2025-01-01', verification: 'verified',
+        price: { amount: 1, currency: 'INR', source: 'QAQUOTE', sourceType: 'quote', verifiedOn: '2025-01-01' } };
+      const saved = await post('/api/catalog', fixture);
+      expect(saved.status).toBe(201);
+      const product = (await j('/api/catalog')).body.find((p: { id: string }) => p.id === saved.body.id);
+      expect(product).toMatchObject(fixture);
+      devices.push({ id: crypto.randomUUID(), projectId: pid, name: category, type: category, productId: product.id,
+        manufacturer: product.manufacturer, model: product.model, sku: product.sku, quantity: 1,
+        quantitySource: 'technician', floorId: null, x: 0, y: 0, status: 'proposed', origin: 'manual',
+        poePowered: false, powerDrawW: null, networkIds: [], notes: '' });
+    }
+    expect((await j(`/api/projects/${pid}/collections/devices`, { method: 'PUT', body: JSON.stringify(devices) })).status).toBe(200);
+    const cable = {id:'run',projectId:pid,aDeviceId:devices[0].id,bDeviceId:devices[1].id,count:2,aPorts:[],bPorts:[],
+      cableType:'cat6',cableTypeSource:'technician',cableRationale:'',mediaPref:null,lengthOverrideM:12,
+      purpose:'management',status:'installed',notes:'',pathIds:['deleted']};
+    expect((await j(`/api/projects/${pid}/collections/connections`,{method:'PUT',body:JSON.stringify([cable])})).status).toBe(200);
+    const csv = await (await fetch(`${base}/api/projects/${pid}/reports/cables.csv`)).text();
+    expect(csv).toContain('C-run-2');
+    expect(csv).toContain('missing,installed');
+    const res = await fetch(`${base}/api/projects/${pid}/reports/report.pdf`);
+    expect(res.status).toBe(200);
+    const { getDocument } = await import('pdfjs-dist/legacy/build/pdf.mjs');
+    const task = getDocument({ data: new Uint8Array(await res.arrayBuffer()), useSystemFonts: true });
+    try {
+      const doc = await task.promise;
+      let text = '';
+      for (let page = 1; page <= doc.numPages; page++) {
+        const contents = await (await doc.getPage(page)).getTextContent();
+        text += contents.items.map(item => 'str' in item ? item.str : '').join('');
+      }
+      for (const field of ['C-run-1','C-run-2','Cablelengthbreakdown','QA-controller', 'QA-ups', 'QAQUOTE', 'test.invalid/spec', 'test.invalid/sheet', 'VERIFIED'])
+        expect(text.replace(/\s/g, '')).toContain(field);
+    } finally { await task.destroy(); }
+  });
   it('refuses to mark a product verified without evidence', async () => {
     const r = await post('/api/catalog', { manufacturer: 'X', model: 'Y', category: 'switch', verification: 'verified' });
     expect(r.status).toBe(400);

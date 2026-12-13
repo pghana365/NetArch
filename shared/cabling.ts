@@ -1,5 +1,7 @@
+import { priceEvidence } from './evidence.ts';
 import type { Annotation, CableType, Connection, Device, Floor, Product, ProjectSettings, Rack } from './types.ts';
-import { manhattan, round } from './geometry.ts';
+import { routeCable, type Route, type Site } from './routing.ts';
+import { round } from './geometry.ts';
 import { portsOf, productOf, specsOf, speedLabel, type ProductMap } from './ports.ts';
 
 export const CABLE_LABEL: Record<CableType, string> = { cat5e: 'Cat5e', cat6: 'Cat6', cat6a: 'Cat6A', 'fiber-mm': 'Fiber (multimode)', 'fiber-sm': 'Fiber (single-mode)' };
@@ -10,50 +12,24 @@ export interface LengthEstimate {
   totalM: number | null;
   source: 'technician' | 'estimate' | 'unknown';
   assumptions: string[];
+  route: Route;
+  parts: { horizontal: number; vertical: number; drops: number; loops: number; slack: number } | null;
 }
 
-/**
- * Route length estimate. This is NOT a measured length: it is a rectilinear (Manhattan) distance on the
- * floor plan, scaled by the calibrated floor scale, plus slack, service loops, and vertical drops, all of which
- * are editable project assumptions. The technician can override per connection.
- */
-export function estimateLength(c: Connection, devices: Device[], floors: Floor[], annotations: Annotation[], s: ProjectSettings): LengthEstimate {
-  const a = devices.find((d) => d.id === c.aDeviceId);
-  const b = devices.find((d) => d.id === c.bDeviceId);
-  if (c.lengthOverrideM != null) return { perCableM: c.lengthOverrideM, totalM: c.lengthOverrideM * c.count, source: 'technician', assumptions: ['Length entered by technician.'] };
-  const unknown = (why: string): LengthEstimate => ({ perCableM: null, totalM: null, source: 'unknown', assumptions: [why] });
-  if (!a || !b) return unknown('Missing device.');
-  if (a.type === 'internet' || b.type === 'internet') return unknown('WAN/ISP link: length depends on the provider demarcation and is not estimated.');
-  if (!a.floorId || !b.floorId) return unknown('A device is not placed on a floor.');
-  const fa = floors.find((f) => f.id === a.floorId), fb = floors.find((f) => f.id === b.floorId);
-  if (!fa || !fb) return unknown('Floor not found.');
-  const assumptions: string[] = [
-    `Slack factor ×${s.cableSlackFactor} applied to routed distance.`,
-    `Service loop ${s.serviceLoopM} m and vertical drop ${s.dropHeightM} m added at each end.`,
-  ];
-  let horizontalM: number;
-  let verticalM = 0;
-  if (fa.id === fb.id) {
-    if (!fa.pxPerM) return unknown(`Floor "${fa.name}" is not scale-calibrated.`);
-    horizontalM = manhattan(a, b) / fa.pxPerM;
-    const trays = annotations.filter((x) => x.floorId === fa.id && (x.kind === 'tray' || x.kind === 'conduit' || x.kind === 'existing-route'));
-    assumptions.push(trays.length ? 'Rectilinear distance; defined trays/conduits are NOT yet used for routing — refine manually.' : 'Rectilinear distance between device positions; no cable routes defined.');
-  } else {
-    if (!fa.pxPerM || !fb.pxPerM) return unknown('Both floors must be scale-calibrated to estimate an inter-floor run.');
-    const ra = annotations.find((x) => x.floorId === fa.id && x.kind === 'riser');
-    const rb = annotations.find((x) => x.floorId === fb.id && x.kind === 'riser');
-    if (ra && rb) {
-      horizontalM = manhattan(a, ra.points[0]) / fa.pxPerM + manhattan(b, rb.points[0]) / fb.pxPerM;
-      assumptions.push('Routed via the vertical risers marked on each floor.');
-    } else {
-      horizontalM = (manhattan(a, b) / fa.pxPerM + manhattan(a, b) / fb.pxPerM) / 2;
-      assumptions.push("No riser marked on both floors: horizontal run assumes the riser sits between the devices' plan positions (floor plans assumed to be vertically aligned). Mark risers to improve this.");
-    }
-    verticalM = Math.abs(fa.level - fb.level) * fa.floorHeightM;
-    assumptions.push(`Vertical run = ${Math.abs(fa.level - fb.level)} floor(s) × ${fa.floorHeightM} m floor height.`);
+export function estimateLength(c: Connection, devices: Device[], floors: Floor[], annotations: Annotation[], s: ProjectSettings, site: Site = {}): LengthEstimate {
+  const route = routeCable(c,devices,floors,annotations,site);
+  const assumptions = [...route.notes];
+  const result: LengthEstimate = { route, assumptions, source:'unknown', perCableM:null, totalM:null, parts:null };
+  if (c.lengthOverrideM != null) {
+    assumptions.push('Technician override replaces the full estimate. Route verification is separate.');
+    return {...result, source:'technician', perCableM:c.lengthOverrideM, totalM:c.lengthOverrideM*c.count};
   }
-  const per = horizontalM * s.cableSlackFactor + verticalM + 2 * s.dropHeightM + 2 * s.serviceLoopM;
-  return { perCableM: round(per, 1), totalM: round(per * c.count, 1), source: 'estimate', assumptions };
+  const {horizontal,vertical} = route;
+  if (horizontal == null || vertical == null || route.conflict) return result;
+  const drops = 2*s.dropHeightM, loops = 2*s.serviceLoopM, slack = horizontal*(s.cableSlackFactor-1);
+  const per = horizontal+vertical+drops+loops+slack;
+  assumptions.push('Slack applies to horizontal distance. Drops and loops include both ends.');
+  return {...result, parts:{horizontal,vertical,drops,loops,slack}, source:'estimate', perCableM:round(per,1), totalM:round(per*c.count,1)};
 }
 
 /** Capability check: does this cable category support this link speed over this length? */
@@ -96,10 +72,10 @@ export function suggestCable(c: Connection, devices: Device[], products: Product
 }
 
 /** Fill cable types that the technician has not set. Keeps technician choices. */
-export function applyCableSuggestions(connections: Connection[], devices: Device[], floors: Floor[], annotations: Annotation[], products: ProductMap, s: ProjectSettings): Connection[] {
+export function applyCableSuggestions(connections: Connection[], devices: Device[], floors: Floor[], annotations: Annotation[], products: ProductMap, s: ProjectSettings, site: Site = {}): Connection[] {
   return connections.map((c) => {
     if (c.cableTypeSource === 'technician' && c.cableType) return c;
-    const len = estimateLength(c, devices, floors, annotations, s);
+    const len = estimateLength(c, devices, floors, annotations, s, site);
     const sg = suggestCable(c, devices, products, len, s);
     return { ...c, cableType: sg.type, cableTypeSource: 'suggested', cableRationale: sg.rationale };
   });
@@ -133,6 +109,17 @@ export function specsSummary(p: Product | null, d?: Device, products?: ProductMa
   if (sp.rackU != null) parts.push(`${sp.rackU}U`);
   if (sp.totalU != null) parts.push(`${sp.totalU}U rack`);
   if (sp.wifiStandard) parts.push(sp.wifiStandard);
+  if (sp.wifiBands?.length) parts.push(sp.wifiBands.join('/') + ' GHz');
+  if (sp.maxClients) parts.push(sp.maxClients + ' clients');
+  if (sp.inspectionMbps) parts.push(sp.inspectionMbps + ' Mbps inspection');
+  if (sp.maxSessions) parts.push(sp.maxSessions + ' sessions');
+  if (sp.maxAps) parts.push(sp.maxAps + ' APs');
+  if (sp.controllerFamily) parts.push(sp.controllerFamily);
+  if (sp.outputW) parts.push(sp.outputW + ' W output');
+  if (sp.outputVA) parts.push(sp.outputVA + ' VA');
+  if (sp.patchPorts) parts.push(sp.patchPorts + ' patch ports');
+  if (sp.vlan != null) parts.push(sp.vlan ? 'VLAN' : 'No VLAN');
+  if (sp.vpn != null) parts.push(sp.vpn ? 'VPN' : 'No VPN');
   return parts.join('; ') || 'specifications not recorded';
 }
 
@@ -145,6 +132,7 @@ export function buildEquipmentList(devices: Device[], products: ProductMap, rack
   };
   const priceOf = (p: Product | null) => {
     if (!p?.price) return { unitPrice: null, currency: null, priceNote: 'Price not available' };
+    if (!priceEvidence(p)) return { unitPrice: null, currency: p.price.currency, priceNote: 'Estimate or missing evidence. Excluded from costs.' };
     if (p.price.currency !== currency) return { unitPrice: null, currency: p.price.currency, priceNote: `Price in ${p.price.currency}; project currency is ${currency} — not summed` };
     return { unitPrice: p.price.amount, currency: p.price.currency, priceNote: `${p.price.sourceType}: ${p.price.source} (verified ${p.price.verifiedOn})` };
   };
@@ -184,7 +172,7 @@ export interface CostReport {
   hardwareBudget: number | null;
 }
 
-export function costReport(devices: Device[], connections: Connection[], racks: Rack[], floors: Floor[], annotations: Annotation[], products: ProductMap, s: ProjectSettings, budget: number | null): CostReport {
+export function costReport(devices: Device[], connections: Connection[], racks: Rack[], floors: Floor[], annotations: Annotation[], products: ProductMap, s: ProjectSettings, budget: number | null, rooms: Site["rooms"] = []): CostReport {
   const lines = buildEquipmentList(devices, products, racks, s.currency);
   const costed = lines.filter((l) => !l.category.startsWith('endpoint'));
   const hardwareTotal = costed.reduce((a, l) => a + (l.total ?? 0), 0);
@@ -192,7 +180,7 @@ export function costReport(devices: Device[], connections: Connection[], racks: 
   const metres = new Map<CableType, number>();
   let unknown = 0;
   for (const c of connections) {
-    const len = estimateLength(c, devices, floors, annotations, s);
+    const len = estimateLength(c, devices, floors, annotations, s, {rooms,racks});
     if (len.totalM == null) { unknown++; continue; }
     if (!c.cableType) { unknown++; continue; }
     metres.set(c.cableType, (metres.get(c.cableType) ?? 0) + len.totalM);

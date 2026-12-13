@@ -244,6 +244,7 @@ export function createApp() {
       res.send(toCsv(t));
     };
     switch (kind) {
+      case 'evidence.csv': return csv(m.evidence, 'engineering_evidence');
       case 'equipment.csv': return csv(equipmentTable(m), 'equipment');
       case 'cables.csv': return csv(m.cableSchedule, 'cable_schedule');
       case 'validation.csv': return csv(validationTable(m), 'validation');

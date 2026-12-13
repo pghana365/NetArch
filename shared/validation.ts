@@ -1,11 +1,15 @@
 import type { Annotation, Connection, Device, Floor, LogicalNetwork, Product, ProjectSettings, Rack, Requirement, Room, Survey, ValidationResult, ValidationStatus } from './types.ts';
 import { pointInPolygon, pointInRect, round } from './geometry.ts';
 import { poeReports, portSummary, portsOf, productOf, toProductMap, usedPorts } from './ports.ts';
-import { cableSupports, costReport, estimateLength, linkSpeedMbps } from './cabling.ts';
+import { CABLE_LABEL, cableSupports, costReport, estimateLength, linkSpeedMbps } from './cabling.ts';
+import { evaluate } from './matching.ts';
+import { projectCriteria } from './project-criteria.ts';
+import { verifiedSpecs, captureEvidence, reviewDate, statusOf } from './evidence.ts';
+import { specsOf, poeDraw } from './ports.ts';
 import { rackHeight, rackSummary } from './racks.ts';
 import { reqBool, reqNumber, reqText } from './requirements.ts';
 import { analyzeSurvey } from './wifi.ts';
-import { checkNetworks } from './net.ts';
+import { assignedHosts, checkNetworks } from './net.ts';
 
 export interface ValidationInput {
   settings: ProjectSettings;
@@ -31,8 +35,10 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   const dev = (d: Device) => ({ kind: 'device' as const, id: d.id });
   const byId = new Map(devices.map((d) => [d.id, d]));
   const real = devices.filter((d) => d.type !== 'internet');
-  const gear = devices.filter((d) => ['switch', 'router', 'firewall', 'access-point', 'server'].includes(d.type));
+  const gear = devices.filter((d) => ['switch', 'router', 'firewall', 'access-point', 'server', 'controller', 'ups'].includes(d.type));
 
+  if (!reqs.some(r => r.status === 'accepted'))
+    add('OV-REQUIREMENTS', 'overall', 'unverified', 'No accepted requirements', 'The design cannot be checked against project demand until requirements are accepted.');
   if (!devices.length) {
     add('OV-EMPTY', 'overall', 'unverified', 'No design yet', 'There are no devices in the design. Generate a design from Requirements or add devices in Physical design.', [], 'Use "Generate design" or place devices manually.');
   }
@@ -46,8 +52,56 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   if (catMismatch.length) add('HW-CATEGORY', 'hardware', 'fail', 'Product category does not match device type', catMismatch.map((d) => `${d.name} is a ${d.type} but uses a "${productOf(d, products)!.category}" product`).join('; '), catMismatch.map(dev), 'Choose a product of the right category.');
   const demoUsed = devices.filter((d) => productOf(d, products)?.verification === 'demo');
   if (demoUsed.length) add('HW-DEMO', 'hardware', 'warning', 'Demonstration product profiles in use', `${demoUsed.length} device(s) use generic DEMO profiles (not real products, no verified specs/links/prices): ${[...new Set(demoUsed.map((d) => d.name))].join(', ')}.`, demoUsed.map(dev), 'Replace with real catalog products carrying official links and verified specifications.');
-  const unverifiedProd = devices.filter((d) => productOf(d, products)?.verification === 'unverified');
+  const unverifiedProd = devices.filter(d => { const p = productOf(d, products); return p && statusOf(p) === 'unverified'; });
   if (unverifiedProd.length) add('HW-UNVERIFIED', 'hardware', 'unverified', 'Product data not verified', `${unverifiedProd.map((d) => d.name).join(', ')} use catalog entries not yet verified against manufacturer data.`, unverifiedProd.map(dev), 'Verify specifications on the official datasheet and mark the product as verified.');
+  const currentHardware = (d: Device) => {
+    const p = productOf(d, products);
+    return !!p && verifiedSpecs(p) && reviewDate(p.lastVerified,365)==='dated' && !d.customSpecs;
+  };
+  const selected = new Set([...devices,...racks].map(x=>x.productId));
+  for (const p of inp.catalog.filter(p=>selected.has(p.id) && p.verification!=='demo')) {
+    const review = [
+      p.verification==='verified' && reviewDate(p.lastVerified,365)!=='dated' && 'specifications',
+      p.price && reviewDate(p.price.verifiedOn,30)!=='dated' && 'price',
+      p.availability!=='unknown' && reviewDate(p.availabilityChecked,30)!=='dated' && 'stock',
+    ].filter(Boolean);
+    if (review.length) add('HW-REVIEW','hardware','warning',p.model+' · review evidence',review.join(', ')+'. Check the original source before relying on these values.');
+  }
+  for (const d of gear) {
+    const p = productOf(d, products);
+    if (d.productId && !p) add('HW-MISSING', 'hardware', 'unverified', `${d.name}: catalog record missing`, 'Select an available product.', [dev(d)]);
+    if (!p) continue;
+    const spec = specsOf(d, products);
+    if (d.type === 'switch' && (inp.networks?.some(n => n.vlanId != null) || reqBool(reqs, 'tech.segmentation')) && !spec.vlan)
+      add('HW-VLAN', 'hardware', spec.vlan === false ? 'fail' : 'unverified', `${d.name}: VLAN support`, 'Confirm VLAN support before assigning tagged networks.', [dev(d)]);
+    if (d.type === 'access-point' && spec.controllerRequired) {
+      const controllers = devices.filter(x => x.type === 'controller');
+      const match = controllers.some(x => spec.controllerFamily && specsOf(x, products).controllerFamily === spec.controllerFamily);
+      if (!match) add('HW-CONTROLLER', 'hardware', 'unverified', `${d.name}: controller required`, 'Confirm controller family, licensing and supported AP models.', [dev(d)]);
+    }
+    if (p.verification === 'demo') continue;
+    const criteria = projectCriteria(p.category, reqs, s, false);
+    const match = evaluate(p, criteria);
+    if (!match.qualified) add('HW-CRITERIA', 'hardware', match.unconfirmed ? 'unverified' : 'fail',
+      `${d.name}: product requirements`, match.results.filter(r => r.result !== 'pass').map(r => r.label + ': ' + r.actual).join(', '), [dev(d)], 'Review catalog evidence and project criteria.');
+    if (spec.powerW == null && !d.poePowered)
+      add('HW-POWER', 'power', 'unverified', `${d.name}: power demand unknown`, 'Record maximum input power before sizing the supply.', [dev(d)]);
+  }
+  for (const controller of devices.filter(d => d.type === 'controller')) {
+    const { controllerFamily, maxAps } = specsOf(controller, products);
+    if (!controllerFamily || !maxAps) continue;
+    const managed = devices.filter(d => d.type === 'access-point' && specsOf(d, products).controllerFamily === controllerFamily);
+    if (managed.length > maxAps) add('HW-AP-LIMIT', 'hardware', 'warning', `${controller.name}: review AP allocation`,
+      `${managed.length} APs in this family, controller limit ${maxAps}. Verify allocation across controllers.`, [dev(controller)]);
+  }
+  for (const ups of devices.filter(d => d.type === 'ups')) {
+    const limit = specsOf(ups, products).outputW;
+    const cabinet = racks.find(r => r.items.some(i => i.deviceId === ups.id));
+    const supplied = devices.filter(d => d.type !== 'ups' && d.type !== 'patch-panel' && !d.poePowered && cabinet?.items.some(i => i.deviceId === d.id));
+    const known = supplied.reduce((sum, d) => sum + (specsOf(d, products).powerW ?? 0) * d.quantity, 0);
+    add('PW-UPS', 'power', limit && known > limit ? 'warning' : 'unverified', `${ups.name}: UPS load review`,
+      `Known rack equipment input ratings total ${known} W. UPS output ${limit ?? 'unknown'} W. Confirm actual feed assignments, PoE loads, power factor and runtime.`, [dev(ups)]);
+  }
   const fixedChecks: [string, string, (d: Device) => boolean][] = [
     ['equipment.switch', 'switches', (d) => d.type === 'switch' && d.role !== 'core'],
     ['equipment.access-point', 'access points', (d) => d.type === 'access-point'],
@@ -72,7 +126,7 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   for (const c of connections) { connected.add(c.aDeviceId); connected.add(c.bDeviceId); }
   const dangling = connections.filter((c) => !byId.has(c.aDeviceId) || !byId.has(c.bDeviceId));
   if (dangling.length) add('CN-DANGLING', 'connectivity', 'fail', 'Connections reference missing devices', `${dangling.length} connection(s) point to deleted devices.`, dangling.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Delete these connections.');
-  const disconnected = devices.filter((d) => d.type !== 'patch-panel' && !connected.has(d.id) && !(d.type === 'internet' && devices.length === 1));
+  const disconnected = devices.filter((d) => d.type !== 'patch-panel' && d.type !== 'ups' && !connected.has(d.id) && !(d.type === 'internet' && devices.length === 1));
   if (disconnected.length) add('CN-DISCONNECTED', 'connectivity', 'fail', 'Disconnected devices', `${disconnected.map((d) => d.name).join(', ')} ${disconnected.length > 1 ? 'have' : 'has'} no connections.`, disconnected.map(dev), 'Connect each device to an upstream switch/router (Physical design → Connect).');
   if (inet) {
     const adj = new Map<string, string[]>();
@@ -97,9 +151,10 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   }
   if (unassigned.length) add('CN-PORTS', 'connectivity', 'warning', 'Connections with unassigned ports', `${unassigned.length} connection(s) have fewer assigned ports than cables.`, unassigned.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Run "Auto-assign ports" or assign ports manually.');
   if (unknownPorts.length) add('CN-PORTS-UNKNOWN', 'connectivity', 'unverified', 'Port model unknown', `Ports cannot be allocated/checked on: ${[...new Set(unknownPorts)].join(', ')} (no product with a port layout).`, [], 'Select products with port data.');
+  const invalidAssignments = new Set<string>();
   for (const d of devices) {
     const ports = portsOf(d, products);
-    if (!ports.length) continue;
+    if (!ports.length) { invalidAssignments.add(d.id); continue; }
     const counts = new Map<number, number>();
     for (const c of connections) {
       if (c.aDeviceId === d.id) c.aPorts.forEach((p) => counts.set(p, (counts.get(p) ?? 0) + 1));
@@ -108,14 +163,22 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     const dup = [...counts].filter(([, n]) => n > 1).map(([p]) => p);
     if (dup.length) add('CN-DUP-PORT', 'connectivity', 'fail', 'Port assigned more than once', `${d.name}: port(s) ${dup.join(', ')} are used by multiple connections.`, [dev(d)], 'Reassign one of the connections.');
     const range = [...counts.keys()].filter((p) => p < 1 || p > ports.length);
+    if (dup.length || range.length) invalidAssignments.add(d.id);
     if (range.length) add('CN-RANGE', 'connectivity', 'fail', 'Port does not exist', `${d.name} has ${ports.length} ports but port(s) ${range.join(', ')} are assigned.`, [dev(d)], 'Choose existing ports.');
     const sm = portSummary(d, connections, products);
     if (sm.shortage > 0) add('CN-SHORTAGE', 'connectivity', 'fail', 'Port shortage', `${d.name}: ${sm.required} connections required but only ${sm.total} ports exist (short by ${sm.shortage}).`, [dev(d)], 'Add a switch or choose a model with more ports.');
   }
   for (const c of connections) {
     const a = byId.get(c.aDeviceId), b = byId.get(c.bDeviceId);
-    if (!a || !b || !c.cableType) continue;
-    const len = estimateLength(c, devices, floors, annotations, s);
+    if (!a || !b) continue;
+    const left = portsOf(a, products), right = portsOf(b, products);
+    const ends = c.aPorts.map((port, i) => [left[port - 1], right[c.bPorts[i] - 1]]);
+    if (ends.some(([x, y]) => x && y && x.speedMbps !== y.speedMbps))
+      add('CN-SPEED', 'connectivity', 'warning', 'Port speeds differ', `${a.name} and ${b.name}: verify a common negotiated rate and transceiver support.`, [dev(a), dev(b)]);
+    if (ends.some(([x, y]) => x && y && x.media !== y.media))
+      add('CN-PEER-MEDIA', 'connectivity', 'fail', 'Port media differ', `${a.name} and ${b.name} require matching media or a converter.`, [dev(a), dev(b)]);
+    if (!c.cableType) continue;
+    const len = estimateLength(c, devices, floors, annotations, s, {rooms,racks});
     for (const [d, ps] of [[a, c.aPorts], [b, c.bPorts]] as const) {
       const pl = portsOf(d, products);
       const bad = ps.filter((p) => pl[p - 1] && ((pl[p - 1].media === 'fiber') !== c.cableType!.startsWith('fiber')));
@@ -131,10 +194,16 @@ export function validate(inp: ValidationInput): ValidationResult[] {
 
   // ---------- logical networks ----------
   const nets = inp.networks ?? [];
+  const networkIds = new Set(nets.map(n => n.id));
+  const stale = devices.filter(d => d.networkIds.some(id => !networkIds.has(id)));
+  if (stale.length) add('LG-NETWORK', 'connectivity', 'fail', 'Missing logical network',
+    'Devices reference a removed network: ' + stale.map(d => d.name).join(', '), stale.map(dev));
   if (nets.length) {
-    const issues = checkNetworks(nets, (n) => devices.filter((d) => d.networkIds.includes(n.id) && (d.type === 'endpoint' || d.type === 'server')).reduce((a, d) => a + d.quantity, 0));
+    const issues = checkNetworks(nets, n => assignedHosts(n, devices));
     for (const i of issues) add('LG-NETWORK', 'connectivity', i.level, 'Logical network problem', i.message, [], 'Edit the network in Logical design.');
-    if (!issues.length) add('LG-NETWORK', 'connectivity', 'pass', 'Logical networks consistent', `${nets.length} network(s): valid CIDRs, no overlaps, unique VLAN IDs, gateways inside subnets.`, [], '');
+    const incomplete = nets.some(n=>!n.gateway.trim());
+    if (incomplete) add('LG-GATEWAY','connectivity','unverified','Gateway information incomplete','Confirm gateways or document intentionally isolated networks.');
+    if (!issues.length && !stale.length && !incomplete) add('LG-NETWORK', 'connectivity', 'pass', 'Logical networks consistent', `${nets.length} network(s): valid CIDRs, no overlaps, unique VLAN IDs, gateways inside subnets.`, [], '');
     const gen = nets.filter((n) => n.origin === 'generated');
     if (gen.length) add('LG-ASSUMED', 'connectivity', 'unverified', 'VLAN/IP plan is an assumption', `${gen.length} network(s) use generated VLAN IDs and 10.x addressing as planning conventions. Confirm against the organisation's IP plan.`, [], 'Review and adjust VLANs/subnets.');
   }
@@ -144,12 +213,21 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   for (const r of reps) {
     const d = byId.get(r.deviceId)!;
     if (!r.loads.length) continue;
+    for (const pi of r.portIssues) add('PW-PORT', 'power', 'fail', 'PoE port problem', pi.message, [dev(d)], 'Reassign to a PoE port of sufficient class.');
+    const incomplete = !currentHardware(d) || invalidAssignments.has(d.id) || connections.some(c => {
+      const peer = byId.get(c.aDeviceId === d.id ? c.bDeviceId : c.bDeviceId === d.id ? c.aDeviceId : '');
+      if (!peer?.poePowered) return false;
+      const assigned = c.aDeviceId === d.id ? c.aPorts : c.bPorts;
+      const standard = poeDraw(peer, products).requires;
+      return !currentHardware(peer) || (peer.powerDrawW!=null && !peer.notes.trim()) || assigned.length !== c.count || !standard || standard === 'none';
+    });
+    if (incomplete) add('PW-STANDARD', 'power', 'unverified', `${d.name}: PoE delivery unconfirmed`, 'Check current source and load datasheets, draw references, required standards and port assignments.', [dev(d)]);
     if (r.budgetW == null) { add('PW-BUDGET', 'power', 'unverified', 'PoE budget unknown', `${d.name} powers ${r.poePortsUsed} device(s) but its PoE budget is not recorded.`, [dev(d)], 'Record the PoE power budget from the datasheet.'); continue; }
     if (r.loadW > r.budgetW) add('PW-BUDGET', 'power', 'fail', 'PoE budget exceeded', `${d.name}: known PoE load ${round(r.loadW, 0)} W exceeds the ${r.budgetW} W budget.`, [dev(d)], 'Move devices to another PoE switch or use a switch with a larger budget.');
     else if (r.unknownUnits > 0) add('PW-UNKNOWN', 'power', 'unverified', 'PoE load partially unknown', `${d.name}: ${r.unknownUnits} powered port(s) have unknown power draw. Known load ${round(r.loadW, 0)} W of ${r.budgetW} W.`, [dev(d)], 'Enter the PoE draw (datasheet) for those devices.');
     else if (r.loadW > r.budgetW * 0.85) add('PW-BUDGET', 'power', 'warning', 'PoE budget nearly exhausted', `${d.name}: ${round(r.loadW, 0)} W of ${r.budgetW} W (${round((r.loadW / r.budgetW) * 100, 0)}%).`, [dev(d)], 'Leave headroom for expansion.');
-    else add('PW-BUDGET', 'power', 'pass', 'PoE budget sufficient', `${d.name}: ${round(r.loadW, 0)} W of ${r.budgetW} W used (${round(r.budgetW - r.loadW, 0)} W remaining).`, [dev(d)]);
-    for (const pi of r.portIssues) add('PW-PORT', 'power', 'fail', 'PoE port problem', pi.message, [dev(d)], 'Reassign to a PoE port of sufficient class.');
+    else if (!incomplete && !r.portIssues.length) add('PW-BUDGET', 'power', 'pass', 'PoE budget sufficient', `${d.name}: ${round(r.loadW, 0)} W of ${r.budgetW} W used (${round(r.budgetW - r.loadW, 0)} W remaining).`, [dev(d)]);
+
   }
   // powered devices attached to something that cannot supply PoE
   for (const c of connections) for (const [p, o] of [[byId.get(c.aDeviceId), byId.get(c.bDeviceId)], [byId.get(c.bDeviceId), byId.get(c.aDeviceId)]] as const) {
@@ -162,7 +240,13 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   const unplaced = placeable.filter((d) => !d.floorId);
   if (unplaced.length) add('PH-UNPLACED', 'physical', 'warning', 'Devices not placed on a floor', unplaced.map((d) => d.name).join(', '), unplaced.map(dev), 'Drag the device onto the floor plan.');
   if (floors.length && !rooms.some((r) => r.roomType === 'equipment' || r.roomType === 'server-room')) add('PH-EQROOM', 'physical', 'warning', 'No equipment room marked', 'No room is marked as an equipment/server room.', [], 'Draw the equipment room on the floor plan and set its type.');
-  const uncal = floors.filter((f) => !f.pxPerM && devices.some((d) => d.floorId === f.id));
+  if (!floors.length) add('PH-SITE','physical','unverified','No floors recorded','Obtain plans and survey each floor.');
+  const uncal = floors.filter(f => !f.pxPerM);
+  for (const f of floors) {
+    if (f.pxPerM && (!f.calibration?.reference?.trim() || !f.scaleSource))
+      add('PH-BASELINE','physical','unverified',f.name+' · scale evidence missing','Confirm the plan revision and measured baseline. Check a second dimension.',[{kind:'floor',id:f.id}]);
+    if (!rooms.some(r=>r.floorId===f.id)) add('PH-ROOMS','physical','unverified',f.name+' · no room boundaries','Confirm accessible areas, walls and restricted zones before using area estimates.');
+  }
   if (uncal.length) add('PH-SCALE', 'physical', 'warning', 'Floor scale not calibrated', `${uncal.map((f) => f.name).join(', ')}: cable lengths and areas cannot be computed.`, uncal.map((f) => ({ kind: 'floor' as const, id: f.id })), 'Calibrate the scale with a known distance (Floors → Calibrate).');
   const noPlan = floors.filter((f) => !f.previewName);
   if (noPlan.length) add('PH-NOPLAN', 'physical', 'unverified', 'Floor without a plan image', noPlan.map((f) => f.name).join(', '), noPlan.map((f) => ({ kind: 'floor' as const, id: f.id })), 'Upload the floor plan.');
@@ -171,10 +255,28 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     const hitR = rooms.find((r) => r.floorId === d.floorId && r.constraints.noInstall && pointInRect(d, r.geometry));
     if (hitA || hitR) add('PH-RESTRICTED', 'physical', 'fail', 'Device in a restricted area', `${d.name} is inside ${hitA ? `restricted area "${hitA.label || 'unnamed'}"` : `room "${hitR!.name}" (installation not permitted)`}.`, [dev(d)], 'Move the device.');
   }
+  const groups = new Map<string,Connection[]>();
   let unknownLen = 0, estimated = 0;
   const tooLong: Connection[] = [], nearLong: Connection[] = [];
   for (const c of connections) {
-    const len = estimateLength(c, devices, floors, annotations, s);
+    const len = estimateLength(c, devices, floors, annotations, s, {rooms,racks});
+    const r = len.route;
+    const affected = [{kind:'connection' as const,id:c.id}];
+    const label = (byId.get(c.aDeviceId)?.name ?? '?')+' to '+(byId.get(c.bDeviceId)?.name ?? '?');
+    if (!c.cableType || !Object.hasOwn(CABLE_LABEL,c.cableType))
+      add('PH-TYPE','physical',c.cableType?'fail':'unverified',label,'Missing or unsupported cable type.',affected);
+    if (c.lengthOverrideM!=null && (!c.notes.trim() || !c.lengthOverrideM))
+      add('PH-LENGTH-REF','physical','unverified',label,'Check the entered length and record the measurement method, date and field reference.',affected);
+    if (r.status==='verified installed' && !c.notes.trim())
+      add('PH-ROUTE','physical','unverified',label,'Technician confirmation lacks a field reference.',affected);
+    else if (r.status!=='verified installed' || r.conflict)
+      add('PH-ROUTE','physical',r.conflict?'fail':r.horizontal==null || r.status==='approximate'?'unverified':'warning',
+        label+' · '+r.status,r.notes.join(' '),affected);
+    else add('PH-ROUTE','physical','pass',label,'Installed route confirmed by technician. Length assessed separately.',affected);
+    for (const id of r.ids) {
+      if (!groups.has(id)) groups.set(id,[]);
+      groups.get(id)!.push(c);
+    }
     if (len.source === 'unknown') { const a = byId.get(c.aDeviceId), b = byId.get(c.bDeviceId); if (a?.type !== 'internet' && b?.type !== 'internet') unknownLen++; continue; }
     if (len.source === 'estimate') estimated++;
     if (c.cableType && !c.cableType.startsWith('fiber') && len.perCableM != null) {
@@ -183,19 +285,60 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   }
   if (tooLong.length) add('PH-CABLE-LEN', 'physical', 'fail', 'Copper run exceeds limit', `${tooLong.length} copper connection(s) are estimated longer than ${s.copperMaxM} m.`, tooLong.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Add an intermediate switch or use fiber.');
   if (nearLong.length) add('PH-CABLE-LEN', 'physical', 'warning', 'Copper run near limit', `${nearLong.length} copper connection(s) are within 10% of the ${s.copperMaxM} m limit (estimate).`, nearLong.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Verify the real route length.');
+  for (const p of annotations.filter(p=>p.kind!=='restricted')) {
+    const group=groups.get(p.id)??[];
+    const count=group.reduce((n,c)=>n+c.count,0);
+    const shaftLevels=annotations.filter(a=>a.kind==='riser' && a.shaft===p.shaft)
+      .map(a=>floors.find(f=>f.id===a.floorId)?.level).sort((a,b)=>(a??0)-(b??0));
+    const discontinuous=shaftLevels.length<2 || shaftLevels.some((level,i)=>level==null || i>0 && level!==shaftLevels[i-1]!+1);
+    const invalid=p.kind==='riser' ? !p.shaft?.trim() || p.points.length!==1 || discontinuous : p.points.length<2 || p.points.every(x=>x.x===p.points[0].x && x.y===p.points[0].y);
+    add('PH-PATH','physical',p.capacity!=null && count>p.capacity?'fail':invalid || !p.capacity || !p.reference?.trim()?'unverified':'pass',
+      p.label+' · '+count+' / '+(p.capacity??'unknown')+' cables',
+      invalid?'Check pathway geometry or shaft ID.':'Assigned cables only. Record capacity evidence and confirm usable fill, segregation and bend radii.',
+      group.map(c=>({kind:'connection',id:c.id})));
+  }
   if (unknownLen) add('PH-CABLE-UNKNOWN', 'physical', 'unverified', 'Cable lengths unknown', `${unknownLen} connection(s) have no length estimate (floor scale, placement or inter-floor data missing).`, [], 'Calibrate floors, place devices, or enter lengths manually.');
-  if (estimated) add('PH-CABLE-EST', 'physical', 'unverified', 'Cable lengths are estimates', `${estimated} connection length(s) come from rectilinear distance + slack assumptions, not from surveyed routes.`, [], 'Replace with measured lengths where known (technician override).');
+  if (estimated) add('PH-CABLE-EST', 'physical', 'unverified', 'Cable lengths are estimates', `${estimated} connection length(s) come from plan geometry and allowances, not from surveyed routes.`, [], 'Replace with measured lengths where known (technician override).');
   for (const rk of racks) {
     const sm = rackSummary(rk, devices, products);
     const issues: string[] = [];
+    const ref=[{kind:'rack' as const,id:rk.id}];
+    for (const [label,limit,load,key] of [
+      ['Weight (kg)',rk.maxKg,sm.weightKg,'weightKg'],['Power (W)',rk.supplyW,sm.powerW,'powerW'],
+      ['Cooling (W)',rk.coolingW,sm.powerW,'powerW']
+    ] as const) {
+      const known=sm.items.reduce((n,i)=>n+(i[key]??0),0);
+      add('PH-RATING','physical',limit!=null && known>limit?'fail':limit==null || load==null || !rk.reference?.trim() || sm.items.some(i=>!i.device || !currentHardware(i.device))?'unverified':'pass',
+        rk.name+' · '+label,(load??('at least '+known))+' / '+(limit??'unknown')+'. Input ratings approximate heat load. Confirm PoE, UPS losses and airflow.',ref);
+    }
+    if (rk.clearanceMm==null || sm.clearanceMm==null || sm.clearanceMm<rk.clearanceMm)
+      add('PH-CLEARANCE','physical',rk.clearanceMm==null || sm.clearanceMm==null?'unverified':'warning',
+        rk.name+' · depth clearance','Enclosure depth remaining '+(sm.clearanceMm??'unknown')+' mm. Required '+(rk.clearanceMm??'unknown')+' mm. Confirm rails, connectors and ventilation.',ref);
+    if (!rk.reference?.trim()) issues.push('Missing rack site record');
+    const cabinet = products.get(rk.productId ?? '');
+    if (!cabinet || !verifiedSpecs(cabinet) || reviewDate(cabinet.lastVerified,365)!=='dated' || !cabinet.specs.depthMm || !cabinet.specs.widthMm || !cabinet.specs.totalU)
+      issues.push('Verify rack dimensions against a rack datasheet');
+    let oversized = !!cabinet?.specs.totalU && rk.totalU > cabinet.specs.totalU;
+    if (oversized) issues.push('Configured rack height exceeds rated capacity');
     for (const it of sm.items) {
       if (!it.device) issues.push('unknown device in rack');
       else if (it.fit === 'not-rackmountable') issues.push(`${it.device.name} is not rack-mountable`);
       else if (it.fit === 'unknown-size') issues.push(`${it.device.name}: rack height unknown`);
+      if (it.device) {
+        const spec = specsOf(it.device, products);
+        const itemProduct=products.get(it.device.productId??'');
+        if (!itemProduct || !currentHardware(it.device)) issues.push(it.device.name+': confirm mounting data against the datasheet');
+        if (!rk.depthMm || !rk.widthMm || it.device.floorId!==rk.floorId) issues.push('Review enclosure dimensions and floor assignment');
+        if (!spec.depthMm || !spec.widthMm || spec.rackMountable == null) issues.push(it.device.name + ': mounting dimensions incomplete');
+        if ((rk.depthMm && spec.depthMm && spec.depthMm > rk.depthMm) || (rk.widthMm && spec.widthMm && spec.widthMm > rk.widthMm)) {
+          oversized = true;
+          issues.push(it.device.name + ': exceeds enclosure dimensions');
+        }
+      }
       if (it.outOfRange) issues.push(`${it.device?.name ?? '?'} exceeds rack height`);
       if (it.overlaps.length) issues.push(`${it.device?.name ?? '?'} overlaps ${it.overlaps.map((id) => byId.get(id)?.name ?? '?').join(', ')}`);
     }
-    const hard = sm.items.some((i) => i.outOfRange || i.overlaps.length || i.fit === 'not-rackmountable');
+    const hard = oversized || sm.items.some((i) => i.outOfRange || i.overlaps.length || i.fit === 'not-rackmountable');
     if (hard) add('PH-RACK', 'physical', 'fail', `${rk.name}: rack layout invalid`, issues.join('; '), [{ kind: 'rack', id: rk.id }], 'Move equipment so units do not overlap or exceed the rack.');
     else if (issues.length) add('PH-RACK', 'physical', 'unverified', `${rk.name}: rack data incomplete`, issues.join('; '), [{ kind: 'rack', id: rk.id }], 'Record rack-unit heights for these devices.');
     else add('PH-RACK', 'physical', 'pass', `${rk.name}: ${sm.usedU}U of ${sm.totalU}U used`, 'No overlaps or overflow among equipment with known dimensions.', [{ kind: 'rack', id: rk.id }]);
@@ -221,20 +364,26 @@ export function validate(inp: ValidationInput): ValidationResult[] {
       add('WF-NOSURVEY', 'wifi', 'unverified', `${f.name}: no measured Wi-Fi data`, fs.length ? 'No field measurements available. Images, PDFs and synthetic samples cannot verify coverage.' : `${apsF.length} AP(s) are planned without any survey. Coverage is unverified.`, [{ kind: 'floor', id: f.id }], 'Conduct a physical survey and import structured data (CSV/JSON).');
       continue;
     }
-    const an = analyzeSurvey(structured[structured.length - 1], f, rooms, s);
+    const survey = structured[structured.length - 1];
+    const capture = captureEvidence(survey.measurements);
+    const missingEvidence = !survey.file || !survey.frame || capture.status!=='dated' || !f.calibration?.reference?.trim();
+    if (missingEvidence) add('WF-EVIDENCE','wifi','unverified',f.name+' · survey evidence needs review',
+      survey.name+' · '+capture.status+'. Check the original file, frame, capture dates and plan baseline.');
+    const an = analyzeSurvey(survey, f, rooms, s);
     if (!an) {
       add('WF-ALIGN', 'wifi', 'unverified', `${f.name}: survey needs review`, 'No usable measurements on the current plan and calibration.', [{ kind: 'floor', id: f.id }], 'Check alignment and re-import the survey.');
       continue;
     }
-    const st: ValidationStatus = an.confidence === 'low' ? 'unverified' : an.weakPct > 25 ? 'fail' : an.weakPct > 10 ? 'warning' : 'pass';
+    const gaps = an.cells.some(cell=>cell.cls==='N');
+    const st: ValidationStatus = an.confidence === 'low' ? 'unverified' : an.weakPct > 25 ? 'fail' : an.weakPct > 10 ? 'warning' : missingEvidence || gaps ? 'unverified' : 'pass';
     add('WF-WEAK', 'wifi', st, `${f.name}: surveyed points and estimates (threshold ${an.thresholdDbm} dBm)`, `${an.weakPointPct}% of ${an.usedPoints} measured points and ${an.weakPct}% of interpolated area are below threshold; ${an.noDataPct}% of the area has no data. Sampling confidence: ${an.confidence}. This describes the surveyed state only.`, [{ kind: 'floor', id: f.id }], st === 'pass' ? '' : 'See Wi-Fi survey → Recommendations.');
-    if (an.noDataPct > 20) add('WF-NODATA', 'wifi', 'unverified', `${f.name}: large unmeasured area`, `${an.noDataPct}% of the area has no measurement within ${an.radiusM ?? '?'} m.`, [{ kind: 'floor', id: f.id }], 'Collect additional measurements.');
+    if (gaps) add('WF-NODATA', 'wifi', 'unverified', `${f.name}: unmeasured area`, `${an.noDataPct}% of the area has no measurement within ${an.radiusM ?? '?'} m.`, [{ kind: 'floor', id: f.id }], 'Collect additional measurements.');
   }
   const proposedAps = aps.filter((a) => a.status === 'proposed');
   if (proposedAps.length) add('WF-PROPOSED', 'wifi', 'unverified', 'Proposed AP positions are unverified', `${proposedAps.length} proposed AP(s). Placement is a recommendation until installed and re-surveyed; no coverage improvement is claimed.`, proposedAps.map(dev), 'Install, then run a post-install survey.');
 
   // ---------- budget ----------
-  const cost = costReport(devices, connections, racks, floors, annotations, products, s, inp.budget);
+  const cost = costReport(devices, connections, racks, floors, annotations, products, s, inp.budget, rooms);
   if (devices.length) {
     if (!cost.complete) add('BD-PRICES', 'budget', 'unverified', 'Cost estimate incomplete', `${cost.hardwareMissing} equipment line(s) have no verified price${cost.cableMissingPrice.length ? `, cable price missing for ${cost.cableMissingPrice.join(', ')}` : ''}${cost.cableUnknownLengthConnections ? `, ${cost.cableUnknownLengthConnections} cable length(s) unknown` : ''}. The total is a lower bound.`, [], 'Add prices (with source and date) to catalog products and cable rates in Settings.');
     if (inp.budget != null) {

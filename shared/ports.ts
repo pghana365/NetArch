@@ -33,6 +33,7 @@ export function portsOf(d: Device, products: ProductMap): PortInfo[] {
   const specs = specsOf(d, products);
   let groups: PortGroup[] | undefined = specs.portGroups;
   if (!groups?.length) {
+    if (d.productId && d.type !== 'endpoint') return [];
     // Only devices that are inherently "one port per unit" get a default port model.
     if (d.type === 'endpoint' || d.type === 'server' || d.type === 'access-point')
       groups = [{ count: d.type === 'access-point' ? 1 : Math.max(1, d.quantity), media: 'copper', speedMbps: 1000, poe: 'none', role: 'lan' }];

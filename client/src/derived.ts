@@ -13,7 +13,7 @@ export function useDerived() {
     if (!bundle) return { products, results: [], summary: summarize([]), cost: null };
     const { project, floors, rooms, annotations, devices, connections, racks, networks, requirements, surveys } = bundle;
     const results = validate({ settings: project.settings, budget: project.budget, floors, rooms, annotations, devices, connections, racks, networks, requirements, surveys, catalog });
-    const cost = costReport(devices, connections, racks, floors, annotations, products, project.settings, project.budget);
+    const cost = costReport(devices, connections, racks, floors, annotations, products, project.settings, project.budget, bundle.rooms);
     return { products, results, summary: summarize(results), cost };
   }, [bundle, catalog]);
 }

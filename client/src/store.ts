@@ -100,4 +100,10 @@ export const useStore = create<State>((set, get) => ({
   },
 }));
 
-window.addEventListener('beforeunload', (e) => { if (dirty.size) { void useStore.getState().flush(); e.preventDefault(); } });
+window.addEventListener('beforeunload', (e) => {
+  if (dirty.size || useStore.getState().saveState === 'saving') {
+    if (dirty.size) void useStore.getState().flush();
+    e.preventDefault();
+    e.returnValue = true;
+  }
+});

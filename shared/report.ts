@@ -1,9 +1,10 @@
+import { statusOf, captureEvidence, reviewDate } from './evidence.ts';
 import type { Product, ProjectBundle, ValidationResult } from './types.ts';
 import { CABLE_LABEL, buildEquipmentList, costReport, estimateLength, type CostReport, type EquipmentLine } from './cabling.ts';
 import { poeReports, portTable, portsOf, speedLabel, toProductMap, POE_LABEL, type PoeReport } from './ports.ts';
 import { rackSummary, type RackSummary } from './racks.ts';
 import { summarize, validate } from './validation.ts';
-import { analyzeSurvey, interpretationStats, recommendAps, recommendFromInterpretation, type Analysis, type ApRecommendation } from './wifi.ts';
+import { matchesFloor, analyzeSurvey, interpretationStats, recommendAps, recommendFromInterpretation, type Analysis, type ApRecommendation } from './wifi.ts';
 import { round } from './geometry.ts';
 
 export type Row = (string | number)[];
@@ -29,6 +30,7 @@ export interface ReportModel {
   cost: CostReport;
   validation: ValidationResult[];
   summary: ReturnType<typeof summarize>;
+  evidence: Table;
   cableSchedule: Table;
   ports: Table[];
   poe: { report: PoeReport; name: string }[];
@@ -38,6 +40,60 @@ export interface ReportModel {
   products: Map<string, Product>;
 }
 
+function evidenceTable(b: ProjectBundle, products: Map<string,Product>): Table {
+  const rows: Row[] = [];
+  const floor = (id: string|null) => b.floors.find(f=>f.id===id)?.name ?? 'unplaced';
+  const ref = (value?: string) => value?.trim() || 'Missing reference';
+  for (const f of b.floors) {
+    const cal = f.calibration;
+    rows.push(['Plan',f.name,f.file?.originalName ?? 'No plan',f.widthPx+' x '+f.heightPx+' px',
+      f.previewName ? 'Check revision and distortion' : 'Unverified']);
+    rows.push(['Scale',f.name,ref(cal?.reference),f.pxPerM ? f.pxPerM+' px/m' : 'unknown',
+      cal && f.pxPerM ? 'Technician entry · '+cal.meters+' m baseline' : 'Unverified']);
+    rows.push(['Storey height',f.name,'Project setting',f.floorHeightM+' m','Assumption until field checked']);
+  }
+  for (const r of b.rooms) rows.push(['Room',floor(r.floorId)+' / '+r.name,ref(r.constraints.notes),
+    r.constraints.noInstall?'No installation':'No restriction recorded','Technician drawing']);
+  for (const q of b.requirements) rows.push(['Requirement',q.key+(q.floorId?' / '+floor(q.floorId):''),q.source+' · '+q.description,
+    String(q.value??'unknown'),q.status+' · '+(q.quantityKind??q.priority)]);
+  for (const n of b.networks) rows.push(['Network',n.name,ref(n.assumption),n.subnet,n.origin+' · confirm configuration']);
+  const selected = new Set<string>();
+  for (const d of b.devices) {
+    if (d.productId) selected.add(d.productId);
+    rows.push(['Device',d.name,ref(d.notes),floor(d.floorId)+' · '+d.status+' · '+d.quantity+' unit(s)',
+      d.origin+' · '+d.quantitySource+(d.powerDrawW!=null?' · entered '+d.powerDrawW+' W':'')+(d.customSpecs?' · custom specifications':'')]);
+  }
+  for (const a of b.annotations) rows.push([a.kind,floor(a.floorId)+' / '+a.label,ref(a.reference),
+    a.kind==='restricted'?'No installation':(a.capacity??'unknown')+' cables','Technician drawing']);
+  for (const c of b.connections) rows.push(['Cable group','C-'+c.id,ref(c.notes),
+    c.lengthOverrideM==null?'See schedule':c.lengthOverrideM+' m entered per cable',c.status+' · verify length separately']);
+  for (const r of b.racks) {
+    if (r.productId) selected.add(r.productId);
+    rows.push(['Rack',r.name,ref(r.reference),
+      (r.maxKg??'?')+' kg, supply '+(r.supplyW??'?')+' W, cooling '+(r.coolingW??'?')+' W',r.origin+' · confirm limits']);
+  }
+  for (const id of selected) {
+    const p = products.get(id);
+    if (!p) { rows.push(['Hardware',id,'Missing catalog entry','unknown','Unverified']); continue; }
+    const name = p.manufacturer+' '+p.model;
+    rows.push(['Hardware',name,p.specSource || 'Missing reference',p.lastVerified || 'unknown',statusOf(p)+' · '+reviewDate(p.lastVerified,365)]);
+    if (p.price) rows.push(['Price',name,p.price.sourceType+' · '+p.price.source,p.price.verifiedOn,reviewDate(p.price.verifiedOn,30)]);
+    if (p.availability!=='unknown') rows.push(['Stock',name,p.availabilitySource || 'Missing reference',
+      p.availability+' · '+(p.availabilityChecked??'unknown'),reviewDate(p.availabilityChecked,30)]);
+  }
+  for (const s of b.surveys) {
+    const f = b.floors.find(x=>x.id===s.floorId);
+    const times = captureEvidence(s.measurements);
+    if (s.parseNotes.length) rows.push(['Import notes',s.name,s.file?.originalName??'Missing file',s.parseNotes.join(' '),'Check rejected records']);
+    const frame = !f || !s.frame ? 'frame unverified' : matchesFloor(s,f) ? 'frame matches' : 'frame mismatch';
+    rows.push(['Wi-Fi',floor(s.floorId)+' / '+s.name,s.file?.originalName??'Missing file',
+      s.measurements.length ? times.range : 'No structured readings',
+      s.synthetic?'Synthetic':s.measurements.length ? times.status+' · '+frame+' · '+times.dated+'/'+s.measurements.length+' dated' : 'Reference only']);
+  }
+  return {title:'Engineering evidence',columns:['Item','Scope','Source or field reference','Value or capture time','Basis and review'],rows,
+    note:'Technician references are declarations. Confirm originals and revisions. Review prompts use 365 days for specifications and surveys, 30 days for prices and stock. Recheck after site changes regardless of age. Missing values remain unverified.'};
+}
+
 export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportModel {
   const products = toProductMap(catalog);
   const { project, devices, connections, floors, annotations, racks, rooms, surveys } = bundle;
@@ -45,21 +101,32 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
   const name = (id: string) => devices.find((d) => d.id === id)?.name ?? '?';
   const validation = validate({ settings: s, budget: project.budget, floors, rooms, annotations, devices, connections, racks, networks: bundle.networks, requirements: bundle.requirements, surveys, catalog });
 
-  const cableRows: Row[] = connections.map((c, i) => {
-    const a = devices.find((d) => d.id === c.aDeviceId), b = devices.find((d) => d.id === c.bDeviceId);
-    const len = estimateLength(c, devices, floors, annotations, s);
-    const la = a ? portsOf(a, products).map((p) => p.label) : [], lb = b ? portsOf(b, products).map((p) => p.label) : [];
-    return [
-      `C-${String(i + 1).padStart(3, '0')}`, name(c.aDeviceId), formatPorts(c.aPorts, la), name(c.bDeviceId), formatPorts(c.bPorts, lb), c.cableType ? CABLE_LABEL[c.cableType] : 'not set',
-      c.cableTypeSource === 'technician' ? 'technician' : 'suggested', c.count, len.perCableM ?? 'unknown', len.totalM ?? 'unknown',
-      len.source === 'technician' ? 'technician-entered' : len.source === 'estimate' ? 'ESTIMATE (not measured)' : 'unknown', c.purpose, c.status,
-    ];
-  });
+  const cableRows: Row[] = [];
+  for (const c of connections) {
+    const len = estimateLength(c, devices, floors, annotations, s, {rooms,racks});
+    const labels = (id: string) => {
+      const d = devices.find(x=>x.id===id);
+      return d ? portsOf(d,products).map(p=>p.label) : [];
+    };
+    const la=labels(c.aDeviceId), lb=labels(c.bDeviceId);
+    const type=c.cableType;
+    const paths=len.route.ids.map(id=>annotations.find(p=>p.id===id)?.label || id).join(' / ');
+    const parts=len.parts;
+    for (let i=0; i<c.count; i++) cableRows.push([
+      'C-'+c.id+'-'+(i+1),name(c.aDeviceId),la[c.aPorts[i]-1] ?? c.aPorts[i] ?? 'unknown',
+      name(c.bDeviceId),lb[c.bPorts[i]-1] ?? c.bPorts[i] ?? 'unknown',
+      type ? CABLE_LABEL[type] : 'unknown', type ? type.startsWith('fiber')?'fiber':'copper' : 'unknown',
+      len.perCableM ?? 'unknown', len.source, len.route.status,c.status,c.purpose,c.cableTypeSource,
+      ...(['horizontal','vertical','drops','loops','slack'] as const).map(k=>parts?round(parts[k],2):'unknown'),
+      paths || 'none',len.assumptions.join(' '),
+    ]);
+  }
   const cableSchedule: Table = {
     title: 'Cable schedule',
-    columns: ['ID', 'From', 'From port(s)', 'To', 'To port(s)', 'Cable', 'Type source', 'Qty', 'Length each (m)', 'Total (m)', 'Length basis', 'Purpose', 'Status'],
+    columns: ['ID','From','From port','To','To port','Cable','Media','Length (m)','Basis','Route','Installation','Purpose','Type source',
+      'Horizontal (m)','Riser (m)','Drops (m)','Loops (m)','Slack (m)','Pathways','Assumptions'],
     rows: cableRows,
-    note: 'Estimated lengths use rectilinear distance on the floor plan × slack + service loops + drops (project assumptions). They are not measured routes.',
+    note: 'One row per cable. Estimated lengths include horizontal slack, risers, drops and loops. Installation and route confirmation do not certify measured length.',
   };
 
   const ports: Table[] = devices.filter((d) => ['switch', 'router', 'firewall'].includes(d.type) && portsOf(d, products).length).map((d) => ({
@@ -86,13 +153,13 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
     const st = img?.interpretation ? interpretationStats(img.interpretation) : null;
     return {
       floorId: f.id, floorName: f.name, analysis, recommendations: recs,
-      surveys: fs.map((x) => ({ name: x.name, type: x.sourceType, synthetic: x.synthetic, points: x.measurements.length, note: x.sourceType === 'heatmap-image' ? 'Image only: inferred colours, no measurements' : x.sourceType === 'pdf-report' ? 'Stored for reference; contents not analysed' : 'Structured measurements' })),
+      surveys: fs.map((x) => ({ name: x.name, type: x.sourceType, synthetic: x.synthetic, points: x.measurements.length, note: x.sourceType === 'heatmap-image' ? 'Image only: inferred colours, no measurements' : x.sourceType === 'pdf-report' ? 'Stored for reference; contents not analysed' : structured.at(-1)?.id===x.id ? 'Selected for analysis. Check frame and coverage.' : 'Structured import' })),
       imageSummary: st ? `Image-inferred (not measured): ~${st.weakPct}% of coloured area weak, ${st.mediumPct}% medium, ${st.strongPct}% strong; ${st.coveredPct}% of image covered by heatmap colours.` : null,
     };
   });
 
   return {
-    generatedAt: new Date().toISOString(), bundle, equipment: buildEquipmentList(devices, products, racks, s.currency), cost: costReport(devices, connections, racks, floors, annotations, products, s, project.budget),
+    evidence: evidenceTable(bundle, products), generatedAt: new Date().toISOString(), bundle, equipment: buildEquipmentList(devices, products, racks, s.currency), cost: costReport(devices, connections, racks, floors, annotations, products, s, project.budget, rooms),
     validation, summary: summarize(validation), cableSchedule, ports, poe, racks: racks.map((r) => ({ rack: r, summary: rackSummary(r, devices, products) })), networks: nets, wifi, products,
   };
 }
@@ -104,8 +171,8 @@ export function equipmentTable(m: ReportModel): Table {
     columns: ['Item', 'Category', 'Manufacturer', 'Model', 'SKU', 'Qty', 'Specifications', `Unit price (${cur})`, `Total (${cur})`, 'Price source', 'Product page', 'Datasheet', 'Verification', 'Last verified'],
     rows: m.equipment.map((l) => [
       l.deviceNames.length > 3 ? `${l.deviceNames.slice(0, 3).join(', ')} +${l.deviceNames.length - 3}` : l.deviceNames.join(', '), l.category, l.manufacturer || '—', l.model || '—', l.sku || '—', l.qty, l.specsSummary,
-      l.unitPrice ?? 'not available', l.total ?? 'not available', l.priceNote, l.product?.officialUrl ?? 'no verified link', l.product?.datasheetUrl ?? 'no verified link',
-      l.product ? l.product.verification.toUpperCase() : 'NO PRODUCT SELECTED', l.product?.lastVerified ?? '—',
+      l.unitPrice ?? 'not available', l.total ?? 'not available', l.priceNote, l.product?.officialUrl ?? 'no verified link', [l.product?.datasheetUrl ?? 'no verified link', l.product?.specSource && l.product.specSource !== l.product.datasheetUrl ? 'Specs: ' + l.product.specSource : ''].filter(Boolean).join(' '),
+      l.product ? statusOf(l.product).toUpperCase() : 'NO PRODUCT SELECTED', l.product?.lastVerified ?? '—',
     ]),
     note: 'Prices are shown only when recorded in the catalog with a source and date. “not available” means unknown, not free.',
   };
@@ -133,8 +200,8 @@ export function costTable(m: ReportModel): Table {
 
 export function racksTable(m: ReportModel): Table {
   const rows: Row[] = [];
-  for (const { rack, summary } of m.racks) for (const it of [...summary.items].sort((a, b) => b.uStart - a.uStart)) rows.push([rack.name, `${it.uStart}${it.heightU && it.heightU > 1 ? '–' + (it.uStart + it.heightU - 1) : ''}`, it.device?.name ?? '?', it.heightU != null ? `${it.heightU}U` : 'unknown', `${summary.usedU}/${summary.totalU}U`]);
-  return { title: 'Rack elevations', columns: ['Rack', 'U position', 'Equipment', 'Height', 'Rack usage (known)'], rows };
+  for (const { rack, summary } of m.racks) for (const it of [...summary.items].sort((a, b) => b.uStart - a.uStart)) rows.push([rack.name, it.face, `${it.uStart}${it.heightU && it.heightU > 1 ? '–' + (it.uStart + it.heightU - 1) : ''}`, it.device?.name ?? '?', it.heightU != null ? `${it.heightU}U` : 'unknown', `${summary.usedU}/${summary.totalU}U`]);
+  return { title: 'Rack elevations', columns: ['Rack', 'Face', 'U position', 'Equipment', 'Height', 'Rack usage (known)'], rows };
 }
 
 export function toCsv(t: Table): string {

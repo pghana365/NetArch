@@ -84,11 +84,12 @@ export function ReportsPage() {
   const files: [string, string, string][] = [
     ['report.pdf', 'Design report (PDF)', 'Summary, assumptions, equipment, cost, cabling, ports, racks, networks, Wi-Fi, validation.'],
     ['equipment.csv', 'Equipment list (CSV)', 'Bill of materials with specifications, prices and price notes.'],
-    ['cables.csv', 'Cable schedule (CSV)', 'Every connection with ports, cable type, length and basis.'],
+    ['cables.csv', 'Cable schedule (CSV)', 'One row per cable with ports, media, route, installation status and length breakdown.'],
     ['ports.csv', 'Port allocation (CSV)', 'Port-by-port assignment per device.'],
     ['racks.csv', 'Rack layout (CSV)', 'Rack positions per device.'],
     ['networks.csv', 'Logical networks (CSV)', 'VLANs and subnets with the basis of each number.'],
     ['cost.csv', 'Cost breakdown (CSV)', 'Hardware and cable cost with explicit unknowns.'],
+    ['evidence.csv', 'Engineering evidence (CSV)', 'Sources, field references, verification gaps and review dates.'],
     ['validation.csv', 'Validation results (CSV)', 'All rule results with status and recommended action.'],
   ];
   return (
