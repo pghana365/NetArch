@@ -80,7 +80,7 @@ export function ReportsPage() {
   const { summary } = useDerived();
   const model = useMemo(() => buildReport(bundle, catalog), [bundle, catalog]);
   const id = bundle.project.id;
-  const exp = async (kind: string) => { await flush(); download(reportUrl(id, kind)); };
+  const exp = async (kind: string) => { if (await flush()) download(reportUrl(id, kind)); };
   const files: [string, string, string][] = [
     ['report.pdf', 'Design report (PDF)', 'Summary, assumptions, equipment, cost, cabling, ports, racks, networks, Wi-Fi, validation.'],
     ['equipment.csv', 'Equipment list (CSV)', 'Bill of materials with specifications, prices and price notes.'],

@@ -134,6 +134,28 @@ describe('survey import', () => {
     expect((await upload(b.project.id, f.id, 's.csv', 'x,y,rssi\n1,2,-60\n', 'text/csv')).status).toBe(422);
     expect((await upload(b.project.id, f.id, 'site.esx', Buffer.from('PK\u0003\u0004zip'), 'application/zip')).status).toBe(415);
   });
+  it('persists survey metadata and floor frame across a bundle reload', async () => {
+    const b = await newProject();
+    const f = (await addFloor(b.project.id)).body;
+    const data = { unit: 'px', measurements: [{ x: 3, y: 4, band: '6', rssi: -70, channel: 37,
+      ssid: 'Lab', bssid: '02:00:00:00:00:01', timestamp: '2026-03-01T12:20:00Z' }] };
+    const fd = new FormData();
+    fd.append('floorId', f.id);
+    fd.append('synthetic', 'true');
+    fd.append('file', new Blob([JSON.stringify(data)], { type: 'application/json' }), 'survey.json');
+    const url = `/api/projects/${b.project.id}`;
+    expect((await j(url + '/surveys', { method: 'POST', body: fd })).status).toBe(201);
+    const saved = (await j(url)).body.surveys[0];
+    expect(saved).toMatchObject({ floorId: f.id, synthetic: true, measurements: data.measurements,
+      frame: { width: f.widthPx, height: f.heightPx }, observedAps: [] });
+  });
+  it('rejects CSV with only incomplete rows before storing a survey', async () => {
+    const b = await newProject();
+    const f = (await addFloor(b.project.id)).body;
+    const result = await upload(b.project.id, f.id, 'empty.csv', 'x_px,y_px,rssi\n1,2,\n,4,-50', 'text/csv');
+    expect(result.status).toBe(422);
+    expect((await j(`/api/projects/${b.project.id}`)).body.surveys).toHaveLength(0);
+  });
   it('accepts a heatmap image but extracts no measurements', async () => {
     const b = await newProject();
     const f = (await addFloor(b.project.id)).body;

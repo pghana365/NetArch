@@ -3,3 +3,8 @@ dist/
 data/
 .env*
 !.env.example
+
+/backups/
+/data.preview-*/
+/data.restored-*/
+/.restore-*/

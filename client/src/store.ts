@@ -34,7 +34,7 @@ interface State {
   updateSurvey: (s: Survey) => void;
   removeSurvey: (id: string) => void;
   removeFloor: (id: string) => void;
-  flush: () => Promise<void>;
+  flush: () => Promise<boolean>;
 }
 
 const dirty = new Set<CollectionName>();
@@ -51,11 +51,20 @@ export const useStore = create<State>((set, get) => ({
   open: async (id) => {
     const b = await api.bundle(id);
     dirty.clear();
-    set({ bundle: b, floorId: b.floors[0]?.id ?? null, selected: null, page: 'setup', saveState: 'idle' });
+    set({ bundle: b, planReport: null, floorId: b.floors[0]?.id ?? null, selected: null, page: 'setup', saveState: 'idle' });
     localStorage.setItem('netarch.project', id);
   },
-  close: () => { void get().flush(); set({ bundle: null, page: 'projects', selected: null, floorId: null }); localStorage.removeItem('netarch.project'); },
-  reload: async () => { const b = get().bundle; if (b) { await get().flush(); set({ bundle: await api.bundle(b.project.id) }); } },
+  close: async () => {
+    if (!(await get().flush())) return;
+    set({ bundle: null, planReport: null, page: 'projects', selected: null, floorId: null });
+    localStorage.removeItem('netarch.project');
+  },
+  reload: async () => {
+    const b = get().bundle;
+    if (!b || !(await get().flush())) return;
+    const bundle = await api.bundle(b.project.id);
+    if (get().bundle === b) set({ bundle });
+  },
   setBundle: (bundle) => set({ bundle }),
   update: (name, fn) => {
     const b = get().bundle; if (!b) return;
@@ -79,7 +88,7 @@ export const useStore = create<State>((set, get) => ({
       const names = [...dirty]; dirty.clear();
       set({ saveState: 'saving' });
       try {
-        for (const n of names) await api.saveCollection(b.project.id, n, get().bundle![n] as unknown[]);
+        for (const n of names) await api.saveCollection(b.project.id, n, b[n] as unknown[]);
         if (dirty.size === 0) set({ saveState: 'saved', saveError: null });
       } catch (e) {
         names.forEach((n) => dirty.add(n));
@@ -87,7 +96,7 @@ export const useStore = create<State>((set, get) => ({
         get().say(`Could not save: ${(e as Error).message}`, true);
       }
     });
-    return inflight;
+    return inflight.then(() => dirty.size === 0);
   },
 }));
 

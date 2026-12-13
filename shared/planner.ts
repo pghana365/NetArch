@@ -1,5 +1,6 @@
 import type { Annotation, Connection, Device, EndpointKind, Floor, LogicalNetwork, Product, Project, Rack, Requirement, Room, Survey } from './types.ts';
 import { centroid, floorBounds, px2m2, round, uid } from './geometry.ts';
+import { matchesFloor } from './wifi.ts';
 import { reqBool, reqNumber, reqText } from './requirements.ts';
 import { allocatePorts, poeDraw, portsOf, toProductMap, type ProductMap } from './ports.ts';
 import { applyCableSuggestions } from './cabling.ts';
@@ -24,6 +25,7 @@ export interface PlanInput {
   catalog: Product[];
   /** devices the technician created or modified: kept as they are */
   keptDevices: Device[];
+  previousNetworks?: LogicalNetwork[];
 }
 export interface PlanOutput { devices: Device[]; connections: Connection[]; racks: Rack[]; networks: LogicalNetwork[]; report: PlanReport }
 
@@ -131,14 +133,23 @@ export function generatePlan(inp: PlanInput): PlanOutput {
   };
   const mainFloor = floors.find((f) => eqRoom(f)) ?? floors[0];
   if (!floors.some((f) => eqRoom(f))) report.missing.push('No equipment/server room is marked on any floor. Core equipment was placed at the centre of the lowest floor — mark an equipment room and regenerate.');
+  const occupied = new Set<string>();
   const place = (f: Floor, idx: number, base?: { x: number; y: number } | null) => {
     const b = base ?? centreOf(f);
-    return { x: round(b.x + (idx % 4) * 34 - 51, 0), y: round(b.y + Math.floor(idx / 4) * 34 - 17, 0) };
+    // Different equipment groups can request the same slot in a room.
+    for (;; idx++) {
+      const x = round(b.x + (idx % 4) * 34 - 51, 0);
+      const y = round(b.y + Math.floor(idx / 4) * 34 - 17, 0);
+      const key = `${f.id}:${x}:${y}`;
+      if (occupied.has(key)) continue;
+      occupied.add(key);
+      return { x, y };
+    }
   };
 
   // ---- access-point counts per floor
   const apFixed = reqNumber(reqs, 'equipment.access-point');
-  const surveyedFloors = new Set(surveys.filter((sv) => sv.measurements.length > 0).map((sv) => sv.floorId));
+  const surveyedFloors = new Set(surveys.filter((sv) => !sv.synthetic && sv.measurements.length > 0 && floors.some(f => matchesFloor(sv, f))).map((sv) => sv.floorId));
   const clientsPerFloor = wirelessClients != null ? distribute(wirelessClients, nF) : null;
   if (wirelessClients != null && nF > 1) report.assumptions.push('Wireless clients are split evenly across floors (no per-floor figure given).');
   const apCalc = floors.map((f, i) => {
@@ -146,6 +157,10 @@ export function generatePlan(inp: PlanInput): PlanOutput {
     const byArea = area.m2 != null ? Math.ceil(area.m2 / s.apCoverageAreaM2) : null;
     const byCap = clientsPerFloor ? Math.ceil(clientsPerFloor[i] / s.clientsPerAp) : null;
     if (wifiWanted && area.m2 == null) report.missing.push(`${f.name}: scale not calibrated, so coverage-based AP count is unknown (capacity-based count only).`);
+    if (wifiWanted && byArea == null && byCap == null) {
+      report.missing.push(`${f.name}: AP quantity unknown without floor area or client demand. Enter a quantity or supply these inputs.`);
+      return 0;
+    }
     const n = wifiWanted ? Math.max(byArea ?? 0, byCap ?? 0, 1) : 0;
     if (wifiWanted) report.calculations.push({
       label: `APs — ${f.name}`, value: String(n), kind: 'calculated',
@@ -202,7 +217,7 @@ export function generatePlan(inp: PlanInput): PlanOutput {
         const pos = hasSurvey ? centreOf(f) : { x: box.x + ((c + 0.5) / cols) * box.w, y: box.y + ((r + 0.5) / rowsN) * box.h };
         const d = withProduct(mk({
           name: nextName('AP'), type: 'access-point', floorId: f.id, x: round(pos.x + (hasSurvey ? k * 20 : 0), 0), y: round(pos.y, 0), poePowered: true,
-          quantitySource: apFixed?.kind === 'fixed' ? 'fixed' : 'calculated', notes: 'PROPOSED position from a uniform grid — not a verified placement. Verify with a Wi-Fi survey.',
+          quantitySource: apFixed?.kind === 'fixed' ? 'fixed' : 'calculated', notes: hasSurvey ? 'Placeholder only. Review survey recommendations before positioning.' : 'PROPOSED position from a uniform grid — not a verified placement. Verify with a Wi-Fi survey.',
         }), apProduct, 'No catalog product selected');
         apDevs.push(d);
       }
@@ -482,5 +497,18 @@ export function generatePlan(inp: PlanInput): PlanOutput {
 
   report.assumptions.push('Equipment positions are proposals (grid / room centres). Move them to real installation points; cable length estimates depend on it.');
   report.assumptions.push('Generated designs are NOT validated engineering approval. A physical Wi-Fi survey and site verification are required.');
-  return { devices, connections: finalConns, racks, networks: nets, report };
+  // Retain IDs and technician edits only for unambiguous matching networks.
+  const previous = inp.previousNetworks ?? [];
+  const networks = previous.filter(n => n.origin === 'technician');
+  for (const n of nets) {
+    const matches = previous.filter(old => old.vlanId === n.vlanId && old.subnet === n.subnet && old.purpose === n.purpose);
+    if (matches.length !== 1) {
+      networks.push(n);
+      continue;
+    }
+    const old = matches[0];
+    for (const device of devices) device.networkIds = device.networkIds.map(id => id === n.id ? old.id : id);
+    if (old.origin === 'generated') networks.push({ ...n, id: old.id });
+  }
+  return { devices, connections: finalConns, racks, networks, report };
 }

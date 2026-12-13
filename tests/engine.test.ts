@@ -72,6 +72,11 @@ describe('catalog and matching', () => {
 
 describe('Wi-Fi survey parsing and analysis', () => {
   const f = floor();
+  it('rejects empty coordinates and RSSI without losing valid zero coordinates', () => {
+    const parsed = parseSurveyCsv('x_px,y_px,rssi\n,20,-60\n5, ,-50\n20,30,\n0,0,-71', f);
+    expect(parsed.measurements).toMatchObject([{ x: 0, y: 0, rssi: -71 }]);
+    expect(parsed.notes.join(' ')).toContain('3 row(s) rejected');
+  });
   it('rejects ambiguous coordinates', () => {
     const r = parseSurveyCsv('x,y,rssi\n1,2,-60\n', f);
     expect(r.measurements).toHaveLength(0);
@@ -141,6 +146,7 @@ describe('port, PoE and cabling engine', () => {
     const conns = allocatePorts(devices, [{ id: 'c', projectId: 'p1', aDeviceId: 'sw', bDeviceId: 'cam', count: 3, aPorts: [], bPorts: [], cableType: null, cableTypeSource: 'suggested', cableRationale: '', mediaPref: null, lengthOverrideM: null, purpose: 'access', status: 'planned', notes: '' }], products).connections;
     const r = poeReports(devices, conns, products).find((x) => x.deviceId === 'sw')!;
     expect(r.unknownUnits).toBe(3);
+    expect(r.remainingW).toBeNull();
     expect(r.loadW).toBe(0);
   });
   it('uses technician-provided PoE draw', () => {
@@ -186,6 +192,32 @@ describe('plan generation and validation', () => {
   ];
   const run = () => generatePlan({ project, floors: [f], rooms, annotations: [], requirements: reqs, surveys: [], catalog: DEMO_CATALOG, keptDevices: [] });
 
+  it('does not invent an AP when neither area nor demand is known', () => {
+    const plan = generatePlan({ project, floors: [floor({ pxPerM: null })], rooms: [], annotations: [], requirements: reqs, surveys: [], catalog: DEMO_CATALOG, keptDevices: [] });
+    expect(plan.devices.some(d => d.type === 'access-point')).toBe(false);
+    expect(plan.report.missing.join(' ')).toContain('AP quantity unknown');
+  });
+  it('reuses a renamed management network on regeneration', () => {
+    const previousNetworks = run().networks;
+    const mgmt = previousNetworks.find(n => n.vlanId === 99)!;
+    mgmt.name = 'Mgmt Audit';
+    mgmt.origin = 'technician';
+    const out = generatePlan({ project, floors: [f], rooms, annotations: [], requirements: reqs, surveys: [], catalog: DEMO_CATALOG, keptDevices: [], previousNetworks });
+    expect(out.networks.filter(n => n.vlanId === 99)).toEqual([mgmt]);
+    expect(out.devices.find(d => d.type === 'switch')?.networkIds).toContain(mgmt.id);
+  });
+  it('uses the firewall fiber interface for a fiber-only core', () => {
+    const out = run();
+    const fw = out.devices.find(d => d.type === 'firewall')!;
+    const link = out.connections.find(c => c.aDeviceId === fw.id)!;
+    expect(link.cableType).toMatch(/^fiber/);
+    expect([5, 6]).toContain(link.aPorts[0]);
+  });
+  it('keeps generated router, firewall and switches separately selectable', () => {
+    const gear = run().devices.filter(d => ['router', 'firewall', 'switch'].includes(d.type));
+    expect(gear.length).toBeGreaterThan(2);
+    expect(new Set(gear.map(d => [d.floorId, d.x, d.y].join(':'))).size).toBe(gear.length);
+  });
   it('generates a deterministic design with labelled calculations', () => {
     const a = run(), b = run();
     expect(a.devices.length).toBeGreaterThan(0);
@@ -213,6 +245,20 @@ describe('plan generation and validation', () => {
     const blocked = rooms.map((r) => ({ ...r, constraints: { noInstall: true, notes: '' }, geometry: { ...r.geometry, x: ap.x - 5, y: ap.y - 5, w: 10, h: 10 } }));
     const res = validate({ settings: project.settings, budget: null, floors: [f], rooms: blocked, annotations: [], devices: out.devices, connections: out.connections, racks: out.racks, networks: out.networks, requirements: reqs, surveys: [], catalog: DEMO_CATALOG });
     expect(res.some((r) => r.category === 'physical' && r.status === 'fail')).toBe(true);
+  });
+  it('keeps demonstration surveys out of field evidence and reports', () => {
+    const out = run();
+    const survey: Survey = { id: 's', projectId: project.id, floorId: f.id, name: 'demo', sourceType: 'structured-csv', file: null,
+      measurements: parseSurveyCsv('x_px,y_px,rssi\n100,100,-80', f).measurements, observedAps: [], imageW: 0, imageH: 0,
+      alignment: f.alignment, interpretation: null, parseNotes: [], synthetic: true, notes: '', createdAt: '' };
+    const bundle = { project, building: null, floors: [f], rooms, annotations: [], devices: out.devices, connections: out.connections, racks: out.racks, networks: out.networks, requirements: reqs, surveys: [survey] };
+    const report = buildReport(bundle, DEMO_CATALOG);
+    expect(report.wifi[0].analysis).toBeNull();
+    expect(report.validation).toContainEqual(expect.objectContaining({ rule: 'WF-NOSURVEY', status: 'unverified' }));
+    survey.synthetic = false;
+    const field = buildReport(bundle, DEMO_CATALOG);
+    expect(field.wifi[0].analysis?.min).toBe(-80);
+    expect(field.validation).not.toContainEqual(expect.objectContaining({ rule: 'WF-WEAK', status: 'pass' }));
   });
   it('exports CSV with unknowns left unknown', () => {
     const out = run();

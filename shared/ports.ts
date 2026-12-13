@@ -104,6 +104,14 @@ export function allocatePorts(devices: Device[], connections: Connection[], prod
       const prefs = rolePrefs(dev, side, c.purpose);
       // switches: never spill access traffic onto uplink ports (reserved) — report a shortage instead
       const free = ports.filter((p) => !taken.has(p.index) && (dev.type !== 'switch' || prefs.includes(p.role)));
+      // Prefer a medium the other end can actually use, including a pinned peer port.
+      const peerPorts = portsOf(peer, products);
+      const theirs = side === 'a' ? c.bPorts : c.aPorts;
+      const peerTaken = usedPorts(peer.id, out);
+      const peerRoles = rolePrefs(peer, side === 'a' ? 'b' : 'a', c.purpose);
+      const peerMedia = new Set(peerPorts.filter(p => theirs.includes(p.index) ||
+        (theirs.length < c.count && !peerTaken.has(p.index) && (peer.type !== 'switch' || peerRoles.includes(p.role)))
+      ).map(p => p.media));
       const peerNeedsPoe = peer.poePowered;
       const peerReq = peerNeedsPoe ? POE_RANK[poeDraw(peer, products).requires ?? 'af'] : 0;
       const score = (p: PortInfo) => {
@@ -112,6 +120,7 @@ export function allocatePorts(devices: Device[], connections: Connection[], prod
         s += r === -1 ? 1000 : r * 100;
         const wantMedia = c.mediaPref ?? (c.cableType?.startsWith('fiber') ? 'fiber' : null);
         if (wantMedia && p.media !== wantMedia) s += 500;
+        if (!wantMedia && peerMedia.size && !peerMedia.has(p.media)) s += 500;
         if (peerNeedsPoe && dev.type === 'switch') {
           if (POE_RANK[p.poe] === 0) s += 2000; // would be a hard failure
           else if (POE_RANK[p.poe] < peerReq) s += 1500;
@@ -202,7 +211,7 @@ export function poeReports(devices: Device[], connections: Connection[], product
         else if (draw.requires && POE_RANK[port.poe] < POE_RANK[draw.requires]) rep.portIssues.push({ portIndex: pi, peerName: peer.name, message: `${peer.name} requires ${POE_LABEL[draw.requires]} but port ${port.label} supplies only ${POE_LABEL[port.poe]}.` });
       }
     }
-    if (budgetW != null) rep.remainingW = budgetW - rep.loadW;
+    if (budgetW != null && rep.unknownUnits === 0) rep.remainingW = budgetW - rep.loadW;
     if (rep.loads.length || budgetW != null || poePorts) reports.push(rep);
   }
   return reports;

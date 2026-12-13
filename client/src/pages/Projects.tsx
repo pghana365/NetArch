@@ -94,7 +94,7 @@ export function SetupPage() {
 
   const save = async () => {
     try {
-      await flush();
+      if (!(await flush())) return;
       const nb = await api.updateProject(p.id, { name: p.name, organization: p.organization, description: p.description, budget: p.budget, location: p.location, existingInfrastructure: p.existingInfrastructure, settings: p.settings, building: bld ? { name: bld.name, buildingType: bld.buildingType, floorCount: bld.floorCount, info: bld.info } : undefined });
       setBundle(nb); setDirty(false); say('Project saved');
     } catch (e) { say((e as Error).message, true); }

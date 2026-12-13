@@ -168,7 +168,7 @@ export function createApp() {
       const parsed = isJson ? parseSurveyJson(text, floor) : parseSurveyCsv(text, floor);
       if (!parsed.measurements.length) throw new HttpError(422, `Survey file could not be used: ${parsed.errors.join(' | ') || 'no valid measurements'}`);
       const stored = storeFile(f.buffer, isJson ? 'json' : 'csv');
-      sv = { ...base, sourceType: isJson ? 'structured-json' : 'structured-csv', file: { originalName: f.originalname.slice(0, 200), storedName: stored, mime: isJson ? MIME.json : MIME.csv, size: f.size }, measurements: parsed.measurements, observedAps: parsed.observedAps, imageW: 0, imageH: 0, alignment: { x: 0, y: 0, scale: 1, rotationDeg: 0, opacity: 1 }, parseNotes: parsed.notes };
+      sv = { ...base, sourceType: isJson ? 'structured-json' : 'structured-csv', file: { originalName: f.originalname.slice(0, 200), storedName: stored, mime: isJson ? MIME.json : MIME.csv, size: f.size }, frame: parsed.frame, measurements: parsed.measurements, observedAps: parsed.observedAps, imageW: 0, imageH: 0, alignment: { x: 0, y: 0, scale: 1, rotationDeg: 0, opacity: 1 }, parseNotes: parsed.notes };
     } else if (kind === 'png' || kind === 'jpg') {
       const dim = dimensions(f.buffer);
       const stored = storeFile(f.buffer, kind);

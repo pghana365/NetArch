@@ -58,11 +58,11 @@ function GenerateTab() {
     if (generatedExists && !confirmAction('Regenerate the design? Generated devices, connections and racks are replaced. Devices you created or modified are kept (their connections to generated devices are dropped).')) return;
     const kept = bundle.devices.filter((d) => d.origin !== 'generated');
     const keptIds = new Set(kept.map((d) => d.id));
-    const out = generatePlan({ project: bundle.project, floors: bundle.floors, rooms: bundle.rooms, annotations: bundle.annotations, requirements: bundle.requirements.filter((r) => r.status === 'accepted'), surveys: bundle.surveys, catalog, keptDevices: kept });
+    const out = generatePlan({ project: bundle.project, floors: bundle.floors, rooms: bundle.rooms, annotations: bundle.annotations, requirements: bundle.requirements.filter((r) => r.status === 'accepted'), surveys: bundle.surveys, catalog, keptDevices: kept, previousNetworks: bundle.networks });
     update('devices', () => [...kept, ...out.devices]);
     update('connections', (cs) => [...cs.filter((c) => keptIds.has(c.aDeviceId) && keptIds.has(c.bDeviceId)), ...out.connections]);
     update('racks', (rs) => [...rs.filter((r) => r.origin === 'manual'), ...out.racks]);
-    update('networks', (ns) => [...ns.filter((n) => n.origin === 'technician'), ...out.networks]);
+    update('networks', () => out.networks);
     setReport(out.report);
     say(out.devices.length ? `Design generated: ${out.devices.length} devices, ${out.connections.length} connections.` : 'Nothing could be generated — see the report below.', !out.devices.length);
   };
@@ -79,6 +79,7 @@ function GenerateTab() {
         <div className="card"><div className="empty">{bundle.devices.length ? `This project already has ${bundle.devices.length} devices. Generate again to see the calculation report.` : 'No design yet. Enter requirements, then generate.'}</div></div>
       ) : (
         <>
+          <div className="notice info">Calculations reflect the last generation. Later edits are excluded. Use Documentation for the current saved design.</div>
           {report.conflicts.length > 0 && <div className="notice fail"><strong>Conflicts</strong><ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{report.conflicts.map((c, i) => <li key={i}>{c}</li>)}</ul></div>}
           {report.missing.length > 0 && <div className="notice"><strong>Missing information (nothing was invented to fill these)</strong><ul style={{ margin: '4px 0 0 18px', padding: 0 }}>{report.missing.map((c, i) => <li key={i}>{c}</li>)}</ul></div>}
           <Card title="Calculations">

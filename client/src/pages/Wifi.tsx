@@ -1,6 +1,6 @@
 import { useMemo, useRef, useState } from 'react';
 import type { Survey } from '@shared/types.ts';
-import { analyzeSurvey, classifyHeatmap, interpretationStats, recommendAps, recommendFromInterpretation, surveyImageToCanvas, type ApRecommendation } from '@shared/wifi.ts';
+import { analyzeSurvey, compareSurveys, matchesFloor, classifyHeatmap, interpretationStats, recommendAps, recommendFromInterpretation, surveyImageToCanvas, type ApRecommendation } from '@shared/wifi.ts';
 import { useStore } from '../store.ts';
 import { api, fileUrl } from '../api.ts';
 import { PlanCanvas } from '../PlanCanvas.tsx';
@@ -24,18 +24,27 @@ export function WifiPage() {
   const surveys = bundle.surveys.filter((s) => s.floorId === floor?.id);
   const [sid, setSid] = useState<string | null>(null);
   const sv = surveys.find((s) => s.id === sid) ?? surveys[0] ?? null;
-  const [band, setBand] = useState<'all' | '2.4' | '5' | '6'>('all');
+  const [band, setBand] = useState<{ surveyId?: string; value: 'all' | '2.4' | '5' | '6' }>({ value: 'all' });
   const [upload, setUpload] = useState(false);
   const [show, setShow] = useState({ heat: true, points: true, aps: true, recs: true, image: true });
 
+  // A hidden band filter from another survey can suppress all points.
+  const activeBand = band.surveyId === sv?.id ? band.value : 'all';
+  const [target, setTarget] = useState({ id: '', ssid: '', baseline: '' });
+  const ssid = target.id === sv?.id ? target.ssid : '';
+  const baseline = target.id === sv?.id ? surveys.find(s => s.id === target.baseline) : undefined;
   const settings = bundle.project.settings;
-  const analysis = useMemo(() => (floor && sv && sv.measurements.length ? analyzeSurvey(sv, floor, bundle.rooms, settings, band) : null), [floor, sv, bundle.rooms, settings, band]);
+  const networks = useMemo(() => [...new Set(sv?.measurements.flatMap(m => m.ssid ? [m.ssid] : []))], [sv]);
+  const comparison = useMemo(() => baseline && sv && floor && activeBand !== 'all' && ssid
+    ? compareSurveys(baseline, sv, floor, settings, activeBand, ssid) : null,
+    [baseline, sv, floor, settings, activeBand, ssid]);
+  const analysis = useMemo(() => (floor && sv && sv.measurements.length ? analyzeSurvey(sv, floor, bundle.rooms, settings, activeBand, ssid) : null), [floor, sv, bundle.rooms, settings, activeBand, ssid]);
   const recs: ApRecommendation[] = useMemo(() => {
     if (!floor || !sv) return [];
-    if (analysis) return recommendAps(analysis, floor, bundle.devices, sv.observedAps, settings);
+    if (analysis) return recommendAps(analysis, floor, bundle.devices, sv.observedAps, settings, bundle.requirements, bundle.floors.length);
     if (sv.interpretation) return recommendFromInterpretation(sv.interpretation, sv, floor);
     return [];
-  }, [analysis, floor, sv, bundle.devices, settings]);
+  }, [analysis, floor, sv, bundle.devices, settings, bundle.requirements, bundle.floors.length]);
   const bands = useMemo(() => (sv ? [...new Set(sv.measurements.map((m) => m.band).filter(Boolean))] as string[] : []), [sv]);
 
   if (!floor) return <div className="page"><div className="pagehead"><h2>Wi-Fi survey</h2></div><div className="card"><div className="empty">Add a floor on the Floor plans page first.</div></div></div>;
@@ -65,7 +74,7 @@ export function WifiPage() {
             {surveys.map((s) => <option key={s.id} value={s.id}>{s.name}{s.synthetic ? ' [synthetic]' : ''}</option>)}
           </select>
           <button className="btn sm primary" onClick={() => setUpload(true)}>Import survey</button>
-          {bands.length > 1 && <select className="input" style={{ width: 100 }} value={band} onChange={(e) => setBand(e.target.value as typeof band)} aria-label="Band"><option value="all">All bands</option>{bands.map((b) => <option key={b} value={b}>{b} GHz</option>)}</select>}
+          {bands.length > 0 && <select className="input" style={{ width: 100 }} value={activeBand} onChange={(e) => setBand({ surveyId: sv?.id, value: e.target.value as typeof activeBand })} aria-label="Band"><option value="all">All bands</option>{bands.map((b) => <option key={b} value={b}>{b} GHz</option>)}</select>}
           <span className="sep" />
           <label className="check"><input type="checkbox" checked={show.heat} onChange={(e) => setShow({ ...show, heat: e.target.checked })} /> Coverage</label>
           <label className="check"><input type="checkbox" checked={show.points} onChange={(e) => setShow({ ...show, points: e.target.checked })} /> Points</label>
@@ -77,9 +86,11 @@ export function WifiPage() {
           floor={floor}
           overlay={analysis && show.heat ? (
             <div className="legend"><strong>Interpolated coverage</strong>
+              <div>Dots = {sv?.synthetic ? 'synthetic samples' : 'direct readings'}</div>
+              <div>Faint fill = low confidence</div>
               <div className="li"><i style={{ background: 'rgba(21,128,61,.55)' }} />≥ {analysis.thresholdDbm} dBm</div>
               <div className="li"><i style={{ background: 'rgba(220,38,38,.55)' }} />&lt; {analysis.thresholdDbm} dBm (weak)</div>
-              <div className="li"><i style={{ background: '#e5e7eb' }} />no data (not guessed)</div>
+              <div className="li"><i style={{ background: '#e5e7eb' }} />unsurveyed</div>
             </div>
           ) : sv?.interpretation ? (
             <div className="legend"><strong>Image-inferred classes</strong><div className="li"><i style={{ background: CLS_COLOR.S }} />strong</div><div className="li"><i style={{ background: CLS_COLOR.M }} />medium</div><div className="li"><i style={{ background: CLS_COLOR.W }} />weak</div><div className="faint">Colours only. Not measured.</div></div>
@@ -98,10 +109,17 @@ export function WifiPage() {
                 const w = (it.imageW / it.cols) * sv.alignment.scale, h = (it.imageH / it.rows) * sv.alignment.scale;
                 return <rect key={i} x={p0.x} y={p0.y} width={w} height={h} fill={CLS_COLOR[c as 'S' | 'M' | 'W']} transform={`rotate(${sv.alignment.rotationDeg} ${p0.x} ${p0.y})`} />;
               })}
-              {analysis && show.heat && analysis.cells.map((c, i) => c.cls === 'N' ? null : <rect key={i} x={c.x - analysis.cellPx / 2} y={c.y - analysis.cellPx / 2} width={analysis.cellPx} height={analysis.cellPx} fill={c.cls === 'W' ? 'rgba(220,38,38,.45)' : 'rgba(21,128,61,.30)'} />)}
+              {analysis && show.heat && analysis.cells.map((c, i) => (
+                <rect key={i} x={c.x - analysis.cellWidth / 2} y={c.y - analysis.cellHeight / 2}
+                  width={analysis.cellWidth} height={analysis.cellHeight}
+                  opacity={!c.support ? .25 : c.support < 3 ? .14 : .38}
+                  fill={c.cls === 'N' ? '#94a3b8' : c.cls === 'W' ? '#dc2626' : '#15803d'}>
+                  <title>{c.value == null ? 'Unsurveyed' : `Estimate from ${c.support} locations: ${fmt(c.value, 1)} dBm`}</title>
+                </rect>
+              ))}
               {analysis && show.points && analysis.points.map((p, i) => <circle key={i} cx={p.x} cy={p.y} r={3.5 / k} fill={rssiColor(p.rssi, analysis.thresholdDbm)} stroke="#fff" strokeWidth={1 / k}><title>{p.rssi} dBm</title></circle>)}
-              {show.aps && bundle.devices.filter((d) => d.type === 'access-point' && d.floorId === floor.id).map((d) => <DeviceGlyph key={d.id} d={d} k={k} dim={d.status === 'proposed'} />)}
-              {show.aps && sv?.observedAps.map((o, i) => { const p = planToCanvas(o, floor); return <g key={i}><path d={`M${p.x},${p.y - 9 / k} l${8 / k},${16 / k} h${-16 / k} z`} fill="#6d28d9" stroke="#fff" strokeWidth={1 / k} /><text x={p.x} y={p.y + 28 / k} fontSize={10 / k} textAnchor="middle" fill="#4c1d95" stroke="#fff" strokeWidth={3 / k} paintOrder="stroke">{o.name} (observed)</text></g>; })}
+              {show.aps && bundle.devices.filter((d) => d.type === 'access-point' && d.floorId === floor.id).map((d) => <DeviceGlyph key={d.id} d={d} k={k} dim={d.status !== 'existing'} />)}
+              {show.aps && sv && matchesFloor(sv, floor) && sv.observedAps.filter(o => activeBand === 'all' || !o.band || activeBand === o.band).map((o, i) => { const p = planToCanvas(o, floor); return <g key={i}><path d={`M${p.x},${p.y - 9 / k} l${8 / k},${16 / k} h${-16 / k} z`} fill="#6d28d9" stroke="#fff" strokeWidth={1 / k} /><text x={p.x} y={p.y + 28 / k} fontSize={10 / k} textAnchor="middle" fill="#4c1d95" stroke="#fff" strokeWidth={3 / k} paintOrder="stroke">{o.name} (observed)</text></g>; })}
               {show.recs && recs.map((r) => (
                 <g key={r.id} transform={`translate(${r.x} ${r.y})`}>
                   <circle r={13 / k} fill="none" stroke={r.kind === 'add-ap' ? '#dc2626' : '#d97706'} strokeWidth={2.5 / k} strokeDasharray={`${4 / k}`} />
@@ -139,10 +157,24 @@ export function WifiPage() {
               {sv.parseNotes.map((n, i) => <div key={i} className="notice info small">{n}</div>)}
               {!floor.pxPerM && <div className="notice">The floor scale is not calibrated: radii and areas fall back to proportions of the plan, and metre-based coordinates cannot be imported.</div>}
 
+              {sv.measurements.length > 0 && <>
+                {networks.length > 0 && <Field label="Network (SSID)">
+                  <select className="input" value={ssid} onChange={e => setTarget({ id: sv.id, ssid: e.target.value, baseline: '' })}>
+                    <option value="">All networks</option>
+                    {networks.map(name => <option key={name} value={name}>{name}</option>)}
+                  </select>
+                </Field>}
+                {!analysis && <div className="notice">{matchesFloor(sv, floor)
+                  ? 'No valid points for this network and band.'
+                  : 'Plan or calibration changed. Re-import the original measurements to realign them.'}</div>}
+                <div className="small muted">Filters apply to this view. Validation and PDF use all networks and bands from the last structured field import.</div>
+              </>}
               {analysis && (
                 <>
-                  <h4 style={{ margin: '10px 0 6px' }}>Measured statistics{band !== 'all' ? ` (${band} GHz)` : ''}</h4>
+                  <h4 style={{ margin: '10px 0 6px' }}>{sv.synthetic ? 'Synthetic' : 'Measured'} statistics{activeBand !== 'all' ? ` (${activeBand} GHz)` : ''}</h4>
                   <dl className="kv">
+                    <dt>Confidence</dt><dd>{analysis.confidence} (sampling)</dd>
+                    <dt>Density</dt><dd>{analysis.density == null ? 'Uncalibrated' : `${analysis.density} locations / 100 m²`}</dd>
                     <dt>Locations</dt><dd>{analysis.usedPoints} ({analysis.count} rows)</dd>
                     <dt>RSSI min / mean / max</dt><dd>{analysis.min} / {analysis.mean} / {analysis.max} dBm</dd>
                     <dt>Median</dt><dd>{analysis.median} dBm</dd>
@@ -151,6 +183,19 @@ export function WifiPage() {
                   <h4 style={{ margin: '10px 0 6px' }}>Interpolated coverage</h4>
                   <div className="bar" aria-label="coverage split" style={{ display: 'flex' }}><i style={{ width: `${analysis.goodPct}%`, background: '#15803d' }} /><i style={{ width: `${analysis.weakPct}%`, background: '#dc2626' }} /><i style={{ width: `${analysis.noDataPct}%`, background: '#cbd5e1' }} /></div>
                   <div className="small muted" style={{ marginTop: 4 }}>{analysis.goodPct}% good · {analysis.weakPct}% weak · {analysis.noDataPct}% no data</div>
+                  {sv.frame && surveys.some(other => other.id !== sv.id && other.measurements.length && other.synthetic === sv.synthetic) && <>
+                    <h4>Post-install comparison</h4>
+                    {!ssid || activeBand === 'all' ? <p>Select one SSID and band to compare paired readings.</p> : <>
+                      <Field label="Baseline survey">
+                        <select className="input" value={baseline?.id ?? ''} onChange={e => setTarget({ id: sv.id, ssid, baseline: e.target.value })}>
+                          <option value="">Choose earlier survey…</option>
+                          {surveys.filter(other => other.id !== sv.id && other.synthetic === sv.synthetic && other.measurements.length && other.frame && matchesFloor(other, floor))
+                            .map(other => <option key={other.id} value={other.id}>{other.name} · {new Date(other.createdAt).toLocaleString()}</option>)}
+                        </select>
+                      </Field>
+                      {baseline && <p>{comparison ? `${comparison.matched} paired location${comparison.matched === 1 ? '' : 's'} · mean change ${comparison.meanDelta} dB · ${comparison.recovered} reached threshold · ${comparison.degraded} fell below. Confirm survey order and installation records independently.` : 'No comparable readings. Check location, network, band and survey order.'}</p>}
+                    </>}
+                  </>}
                   {analysis.notes.map((n, i) => <div key={i} className="faint small" style={{ marginTop: 4 }}>• {n}</div>)}
                 </>
               )}
@@ -176,11 +221,11 @@ export function WifiPage() {
               <h4 style={{ margin: '12px 0 6px' }}>AP recommendations ({recs.length})</h4>
               {recs.length === 0 ? <div className="muted small">{analysis || sv.interpretation ? 'No weak regions that justify a recommendation.' : 'Nothing to recommend from this file.'}</div> : recs.map((r) => (
                 <div key={r.id} className="card" style={{ marginBottom: 6 }}><div className="cb small">
-                  <Badge kind={r.kind === 'add-ap' ? 'fail' : 'warning'}>{r.kind.replace(/-/g, ' ')}</Badge> <Badge kind={r.basis === 'measured' ? 'meas' : 'est'}>{r.basis}</Badge> <span className="faint">confidence {r.confidence}</span>
+                  <Badge kind={r.kind === 'add-ap' ? 'fail' : 'warning'}>{r.kind.replace(/-/g, ' ')}</Badge> <Badge kind={r.basis === 'measured' ? 'meas' : 'est'}>{sv.synthetic ? 'synthetic' : r.basis}</Badge> <span className="faint">confidence {r.confidence}</span>
                   <div style={{ marginTop: 4 }}>{r.reason}</div>{r.weakPoints != null && <div className="faint">{r.weakPoints} weak points{r.areaM2 != null ? ` · ~${fmt(r.areaM2, 0)} m²` : ''}</div>}
                 </div></div>
               ))}
-              <p className="faint small">Recommendations are advisory positions to investigate, not approved AP locations.</p>
+              <p className="faint small">Dashed APs are proposed. Dimmed APs may also be designated for reuse. Existing and observed locations require field confirmation. Recommendations do not verify installation or RF performance.</p>
             </div>
           </>
         )}
@@ -209,7 +254,7 @@ function ImportSurvey({ floorId, onClose, onDone }: { floorId: string; onClose: 
       <Field label="Name"><input className="input" value={name} onChange={(e) => setName(e.target.value)} /></Field>
       <label className="check"><input type="checkbox" checked={synthetic} onChange={(e) => setSynthetic(e.target.checked)} /> This file is synthetic / demonstration data (not a real survey)</label>
       <div className="notice info small" style={{ marginTop: 10 }}>
-        <strong>CSV/JSON format.</strong> CSV columns: <code>x_m</code>, <code>y_m</code> (metres from the plan’s top-left corner; needs a calibrated scale) or <code>x_px</code>, <code>y_px</code> (pixels of the plan image), plus <code>rssi</code> and optional <code>band</code>, <code>channel</code>, <code>ssid</code>, <code>bssid</code>. JSON needs <code>"unit": "m"</code> or <code>"px"</code>. Plain <code>x</code>/<code>y</code> without a unit is rejected rather than guessed. Vendor project files (.esx, .ekahau) are not supported — export the measurements as CSV.
+        <strong>CSV/JSON format.</strong> CSV columns: <code>x_m</code>, <code>y_m</code> (metres from the plan’s top-left corner; needs a calibrated scale) or <code>x_px</code>, <code>y_px</code> (pixels of the plan image), plus <code>rssi</code> and optional <code>band</code>, <code>channel</code>, <code>ssid</code>, <code>bssid</code>, <code>timestamp</code> (ISO 8601 with time zone). RSSI in dBm. Band in GHz (2.4, 5 or 6). JSON needs <code>"unit": "m"</code> or <code>"px"</code>. Plain <code>x</code>/<code>y</code> without a unit is rejected rather than guessed. Vendor project files (.esx, .ekahau) are not supported — export the measurements as CSV.
       </div>
     </Modal>
   );

@@ -78,10 +78,10 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
 
   const wifi: WifiFloorReport[] = floors.map((f) => {
     const fs = surveys.filter((x) => x.floorId === f.id);
-    const structured = fs.filter((x) => x.measurements.length);
+    const structured = fs.filter((x) => !x.synthetic && x.measurements.length);
     const analysis = structured.length ? analyzeSurvey(structured[structured.length - 1], f, rooms, s) : null;
-    const recs = analysis ? recommendAps(analysis, f, devices, structured[structured.length - 1].observedAps, s) : [];
-    const img = fs.find((x) => x.interpretation);
+    const recs = analysis ? recommendAps(analysis, f, devices, structured[structured.length - 1].observedAps, s, bundle.requirements, floors.length) : [];
+    const img = fs.find((x) => !x.synthetic && x.interpretation);
     if (img?.interpretation) recs.push(...recommendFromInterpretation(img.interpretation, img, f));
     const st = img?.interpretation ? interpretationStats(img.interpretation) : null;
     return {

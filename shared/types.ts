@@ -292,6 +292,7 @@ export interface Measurement {
   channel?: number | null;
   ssid?: string | null;
   bssid?: string | null;
+  timestamp?: string | null;
 }
 export interface ObservedAp {
   name: string;
@@ -325,6 +326,7 @@ export interface Survey {
   name: string;
   sourceType: SurveySourceType;
   file: FileRef | null;
+  frame?: { plan: string | null; width: number; height: number; pixelsPerMetre: number | null };
   measurements: Measurement[];
   observedAps: ObservedAp[];
   imageW: number;

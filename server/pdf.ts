@@ -29,16 +29,18 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
       const tot = w.reduce((a, b) => a + b, 0);
       const widths = w.map((x) => (x / tot) * W);
       const fs = 7;
+      // PDFKit's built-in Helvetica cannot encode Unicode arrows.
+      const cellText = (value: string | number) => String(value).replaceAll('↔', '<->').replaceAll('→', '->');
       const drawRow = (cells: (string | number)[], head: boolean, statusCol = -1) => {
         doc.font(head ? 'Helvetica-Bold' : 'Helvetica').fontSize(fs);
-        const hs = cells.map((c, i) => doc.heightOfString(String(c), { width: widths[i] - 6 }));
+        const hs = cells.map((c, i) => doc.heightOfString(cellText(c), { width: widths[i] - 6 }));
         const rh = Math.max(...hs) + 6;
         if (doc.y + rh > doc.page.height - 40) { doc.addPage(); doc.y = 36; drawRow(t.columns, true); }
         const y = doc.y;
         if (head) doc.rect(36, y, W, rh).fill('#e2e8f0');
         let x = 36;
         cells.forEach((c, i) => {
-          const s = String(c);
+          const s = cellText(c);
           doc.fillColor(head ? '#0f172a' : i === statusCol ? STATUS_COLOR[s] ?? '#0f172a' : '#1e293b').font(head || i === statusCol ? 'Helvetica-Bold' : 'Helvetica').fontSize(fs).text(s, x + 3, y + 3, { width: widths[i] - 6, lineBreak: true });
           x += widths[i];
         });
@@ -178,7 +180,7 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
     }
 
     h1('8. Validation report');
-    table(validationTable(m), [0.8, 0.9, 1, 2.2, 5, 3]);
+    table(validationTable(m), [1.1, 0.9, 1, 2.2, 5, 3]);
     h1('9. Assumptions');
     const s = p.settings;
     para(`Project assumptions: AP coverage area ${s.apCoverageAreaM2} m² per AP; ${s.clientsPerAp} clients per AP; spare-port target ${s.expansionPercent}%; cable slack ×${s.cableSlackFactor}; service loop ${s.serviceLoopM} m per end; vertical drop ${s.dropHeightM} m per end; copper limit ${s.copperMaxM} m; weak-coverage threshold ${s.rssiThresholdDbm} dBm. All values are editable planning assumptions, not measured facts.`);

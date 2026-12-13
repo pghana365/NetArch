@@ -5,12 +5,16 @@
   "type": "module",
   "scripts": {
     "dev": "concurrently -k -n api,web \"npm:dev:server\" \"npm:dev:client\"",
-    "dev:server": "tsx watch server/index.ts",
+    "dev:server": "concurrently -k -n api,backup \"tsx watch server/index.ts\" \"npm:backup:watch\"",
     "dev:client": "vite",
     "build": "vite build",
-    "start": "npm run build && tsx server/index.ts",
+    "start": "npm run build && concurrently -k -n api,backup \"tsx server/index.ts\" \"npm:backup:watch\"",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "backup": "python3 scripts/backup.py create",
+    "backup:watch": "python3 scripts/backup.py watch",
+    "backup:verify": "python3 scripts/backup.py verify",
+    "restore": "python3 scripts/backup.py restore"
   },
   "dependencies": {
     "express": "^5.3.0",

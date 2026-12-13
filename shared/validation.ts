@@ -208,20 +208,26 @@ export function validate(inp: ValidationInput): ValidationResult[] {
 
   // ---------- Wi-Fi ----------
   const aps = devices.filter((d) => d.type === 'access-point');
-  if (reqBool(reqs, 'tech.wifi-coverage') && !aps.length) add('WF-NOAP', 'wifi', 'fail', 'Wi-Fi required but no access points', 'Wi-Fi coverage is required but the design has no APs.', [], 'Generate a design or add APs.');
+  const wifiRequired = reqBool(reqs, 'tech.wifi-coverage') || (reqNumber(reqs, 'endpoints.wireless-clients')?.value ?? 0) > 0;
+  if ((wifiRequired || aps.length) && !reqNumber(reqs, 'endpoints.wireless-clients'))
+    add('WF-CLIENTS', 'wifi', 'unverified', 'Concurrent wireless client count missing', 'Coverage area or total users alone cannot verify AP capacity.', [], 'Enter the expected concurrent wireless client count in Requirements.');
+  if (wifiRequired && !aps.length) add('WF-NOAP', 'wifi', 'fail', 'Wi-Fi required but no access points', 'Wi-Fi coverage is required but the design has no APs.', [], 'Generate a design or add APs.');
   for (const f of floors) {
     const apsF = aps.filter((a) => a.floorId === f.id);
     const fs = surveys.filter((x) => x.floorId === f.id);
-    const structured = fs.filter((x) => x.measurements.length);
-    if (!apsF.length && !structured.length) continue;
+    const structured = fs.filter((x) => !x.synthetic && x.measurements.length);
+    if (!wifiRequired && !apsF.length && !fs.length) continue;
     if (!structured.length) {
-      add('WF-NOSURVEY', 'wifi', 'unverified', `${f.name}: no measured Wi-Fi data`, fs.length ? 'Only image/PDF survey material is attached: no RSSI measurements, so coverage cannot be verified.' : `${apsF.length} AP(s) are planned without any survey. Coverage is unverified.`, [{ kind: 'floor', id: f.id }], 'Conduct a physical survey and import structured data (CSV/JSON).');
+      add('WF-NOSURVEY', 'wifi', 'unverified', `${f.name}: no measured Wi-Fi data`, fs.length ? 'No field measurements available. Images, PDFs and synthetic samples cannot verify coverage.' : `${apsF.length} AP(s) are planned without any survey. Coverage is unverified.`, [{ kind: 'floor', id: f.id }], 'Conduct a physical survey and import structured data (CSV/JSON).');
       continue;
     }
     const an = analyzeSurvey(structured[structured.length - 1], f, rooms, s);
-    if (!an) continue;
-    const st: ValidationStatus = an.weakPct > 25 ? 'fail' : an.weakPct > 10 ? 'warning' : 'pass';
-    add('WF-WEAK', 'wifi', st, `${f.name}: measured coverage (threshold ${an.thresholdDbm} dBm)`, `${an.weakPointPct}% of ${an.usedPoints} measured points and ${an.weakPct}% of interpolated area are below threshold; ${an.noDataPct}% of the area has no data. This describes the surveyed (existing) state only.`, [{ kind: 'floor', id: f.id }], st === 'pass' ? '' : 'See Wi-Fi survey → Recommendations.');
+    if (!an) {
+      add('WF-ALIGN', 'wifi', 'unverified', `${f.name}: survey needs review`, 'No usable measurements on the current plan and calibration.', [{ kind: 'floor', id: f.id }], 'Check alignment and re-import the survey.');
+      continue;
+    }
+    const st: ValidationStatus = an.confidence === 'low' ? 'unverified' : an.weakPct > 25 ? 'fail' : an.weakPct > 10 ? 'warning' : 'pass';
+    add('WF-WEAK', 'wifi', st, `${f.name}: surveyed points and estimates (threshold ${an.thresholdDbm} dBm)`, `${an.weakPointPct}% of ${an.usedPoints} measured points and ${an.weakPct}% of interpolated area are below threshold; ${an.noDataPct}% of the area has no data. Sampling confidence: ${an.confidence}. This describes the surveyed state only.`, [{ kind: 'floor', id: f.id }], st === 'pass' ? '' : 'See Wi-Fi survey → Recommendations.');
     if (an.noDataPct > 20) add('WF-NODATA', 'wifi', 'unverified', `${f.name}: large unmeasured area`, `${an.noDataPct}% of the area has no measurement within ${an.radiusM ?? '?'} m.`, [{ kind: 'floor', id: f.id }], 'Collect additional measurements.');
   }
   const proposedAps = aps.filter((a) => a.status === 'proposed');
