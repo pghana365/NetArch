@@ -147,8 +147,11 @@ export function routeCable(c: Connection, devices: Device[], floors: Floor[], an
   if (r.status==='approximate') r.notes.push('Incomplete mapped route. Check geometric estimate on site.');
   else if (!r.conflict && c.status==='installed' && selected.length && !r.notes.some(n=>n.includes('position unknown'))) {
     // Bind technician confirmation to the geometry, assignments and scale.
-    r.signature=JSON.stringify([c.aDeviceId,c.bDeviceId,c.count,c.aPorts,c.bPorts,c.cableType,r.ids,r.legs,r.horizontal,r.vertical,r.notes,anns.filter(p=>r.ids.includes(p.id)).map(p=>[p.id,p.points])]);
+    const plans = [...new Set([fa,fb])].map(f=>[f.id,f.previewName,f.pxPerM,f.calibration,
+      f.alignment.x,f.alignment.y,f.alignment.scale,f.alignment.rotationDeg]);
+    r.signature=JSON.stringify([plans,c.aDeviceId,c.bDeviceId,c.count,c.aPorts,c.bPorts,c.cableType,r.ids,r.legs,r.horizontal,r.vertical,r.notes,anns.filter(p=>r.ids.includes(p.id)).map(p=>[p.id,p.points])]);
     if (c.routeProof===r.signature) r.status='verified installed';
+    else if (c.routeProof) r.notes.push('Prior confirmation does not establish this plan and route. Recheck on site.');
   }
   if (r.status!=='verified installed') r.notes.push('Orthogonal tails assumed. Verify access, walls and ceiling on site.');
   return r;

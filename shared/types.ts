@@ -81,6 +81,14 @@ export interface FloorAlignment {
   opacity: number;
 }
 
+export interface Span {
+  a: Pt; b: Pt; meters: number;
+  reference?: string; method?: string; measuredOn?: string;
+}
+export type FloorRevision = Omit<Floor, 'history'> & {
+  archivedAt: string; rooms: Room[]; restrictions: Annotation[];
+};
+
 export interface Floor {
   id: string;
   projectId: string;
@@ -95,7 +103,9 @@ export interface Floor {
   /** canvas px per metre. null = not calibrated */
   pxPerM: number | null;
   scaleSource: 'calibrated' | null;
-  calibration: { reference?: string; a: Pt; b: Pt; meters: number } | null;
+  calibration: Span | null;
+  checks?: Span[];
+  history?: FloorRevision[];
   floorHeightM: number;
   alignment: FloorAlignment;
 }
@@ -266,6 +276,7 @@ export interface Connection {
   cableRationale: string;
   mediaPref: 'fiber' | 'copper' | null;
   pathIds?: string[]; shaft?: string; routeProof?: string;
+  preOverrideM?: number | null; // First displayed estimate per cable. Null records an unavailable baseline.
   lengthOverrideM: number | null; // technician-measured/entered length per cable
   purpose: ConnectionPurpose;
   status: 'planned' | 'existing' | 'installed';

@@ -25,6 +25,7 @@ export interface AiStatus { configured: boolean; model: string | null; requiredE
 export const api = {
   projects: () => call<ProjectListItem[]>('GET', '/api/projects'),
   createProject: (b: unknown) => call<ProjectBundle>('POST', '/api/projects', b),
+  pilotInputs: (id: string) => call<{project:ProjectBundle;catalog:Product[]}>('GET', `/api/projects/${id}/reports/pilot-inputs`),
   bundle: (id: string) => call<ProjectBundle>('GET', `/api/projects/${id}`),
   updateProject: (id: string, b: unknown) => call<ProjectBundle>('PUT', `/api/projects/${id}`, b),
   deleteProject: (id: string) => call<void>('DELETE', `/api/projects/${id}`),
@@ -42,7 +43,7 @@ export const api = {
     f.append('file', file);
     return call<Floor>('POST', `/api/floors/${fid}/plan`, undefined, f);
   },
-  patchFloor: (fid: string, patch: Partial<Floor>) => call<Floor>('PATCH', `/api/floors/${fid}`, patch),
+  patchFloor: (fid: string, patch: Partial<Floor> & { dimensionCheck?: Floor["calibration"] }) => call<Floor>('PATCH', `/api/floors/${fid}`, patch),
   deleteFloor: (fid: string) => call<void>('DELETE', `/api/floors/${fid}`),
   addSurvey: (id: string, floorId: string, file: File, name: string, synthetic: boolean) => {
     const f = new FormData();

@@ -1,3 +1,4 @@
+import { planFiles } from '../shared/planEvidence.ts';
 import { routeCable } from '../shared/routing.ts';
 import PDFDocument from 'pdfkit';
 import fs from 'node:fs';
@@ -198,6 +199,13 @@ export function renderPdf(m: ReportModel): Promise<Buffer> {
     para(`Project assumptions: AP coverage area ${s.apCoverageAreaM2} m² per AP; ${s.clientsPerAp} clients per AP; spare-port target ${s.expansionPercent}%; cable slack ×${s.cableSlackFactor}; service loop ${s.serviceLoopM} m per end; vertical drop ${s.dropHeightM} m per end; copper limit ${s.copperMaxM} m; weak-coverage threshold ${s.rssiThresholdDbm} dBm. All values are editable planning assumptions, not measured facts.`);
 
     h1('10. Pilot evidence');
+    for (const file of planFiles(m.bundle.floors)) {
+      const name = file.storedName;
+      const source = path.join(UPLOAD_DIR, name);
+      if (path.basename(name) !== name || !fs.existsSync(source) || fs.statSync(source).size !== file.size)
+        throw new Error('Missing or incomplete plan attachment');
+      doc.file(source, { name, type: file.mime, description: file.originalName });
+    }
     const evidence = m.evidence;
     const compact = (value: string | number) => String(value).length > 220 ? String(value).slice(0, 200)+'... see evidence CSV' : value;
     table({...evidence,rows:evidence.rows.map(row=>row.map(compact))},[1,2,3,2,2]);

@@ -1,6 +1,7 @@
+import { spanDifference } from './planEvidence.ts';
 import { statusOf, captureEvidence, reviewDate } from './evidence.ts';
 import type { Product, ProjectBundle, ValidationResult } from './types.ts';
-import { CABLE_LABEL, buildEquipmentList, costReport, estimateLength, type CostReport, type EquipmentLine } from './cabling.ts';
+import { baselineLabel, CABLE_LABEL, buildEquipmentList, costReport, estimateLength, type CostReport, type EquipmentLine } from './cabling.ts';
 import { poeReports, portTable, portsOf, speedLabel, toProductMap, POE_LABEL, type PoeReport } from './ports.ts';
 import { rackSummary, type RackSummary } from './racks.ts';
 import { summarize, validate } from './validation.ts';
@@ -44,16 +45,33 @@ function evidenceTable(b: ProjectBundle, products: Map<string,Product>): Table {
   const rows: Row[] = [];
   const floor = (id: string|null) => b.floors.find(f=>f.id===id)?.name ?? 'unplaced';
   const ref = (value?: string) => value?.trim() || 'Missing reference';
-  for (const f of b.floors) {
-    const cal = f.calibration;
-    rows.push(['Plan',f.name,f.file?.originalName ?? 'No plan',f.widthPx+' x '+f.heightPx+' px',
-      f.previewName ? 'Check revision and distortion' : 'Unverified']);
-    rows.push(['Scale',f.name,ref(cal?.reference),f.pxPerM ? f.pxPerM+' px/m' : 'unknown',
-      cal && f.pxPerM ? 'Technician entry · '+cal.meters+' m baseline' : 'Unverified']);
-    rows.push(['Storey height',f.name,'Project setting',f.floorHeightM+' m','Assumption until field checked']);
+  rows.push(['Building', b.building?.name || 'Unknown', 'Technician entry', b.building?.buildingType || 'Unknown', 'Confirm on site']);
+  for (const floorRecord of b.floors) {
+    const current = { ...floorRecord, archivedAt: '', rooms: b.rooms.filter(r=>r.floorId===floorRecord.id),
+      restrictions: b.annotations.filter(a=>a.floorId===floorRecord.id && a.kind==='restricted') };
+    for (const f of [...(floorRecord.history ?? []), current]) {
+      const scope = f.name+' L'+f.level+' · '+(f.archivedAt ? 'Archived '+f.archivedAt : 'Current');
+      const cal = f.calibration;
+      rows.push(['Plan',scope,f.file?.originalName ?? 'No plan',f.file?.storedName ?? 'Blank canvas',
+        f.widthPx+' x '+f.heightPx+' px · check revision and distortion']);
+      rows.push(['Alignment',scope, f.previewName || 'No preview', JSON.stringify(f.alignment), 'Canvas pixels']);
+      rows.push(['Scale',scope,ref(cal?.reference),f.pxPerM ? f.pxPerM+' px/m' : 'unknown',
+        cal && f.pxPerM ? 'Technician entry · '+cal.meters+' m baseline · Unverified' : 'Unverified']);
+      for (const span of [...(cal ? [cal] : []), ...(f.checks ?? [])]) {
+        const result = spanDifference(f.pxPerM,span);
+        rows.push([span===cal?'Baseline':'Independent span',scope,ref(span.reference),
+          JSON.stringify([span.a,span.b])+' px', (span.method || 'Unknown method')+' · '+(span.measuredOn || 'undated')]);
+        if (span!==cal) rows.push(['Dimension check',scope,ref(span.reference),
+          'Independent '+span.meters+' m · calculated '+(result ? result.calculated+' m' : 'unknown'),
+          'Calculated minus independent '+(result ? result.difference+' m' : 'unknown')+' · Unverified']);
+      }
+      for (const r of f.rooms) rows.push(['Room',scope+' / '+r.name,ref(r.constraints.notes),
+        r.roomType+' · '+JSON.stringify(r.geometry)+' px','Technician drawing · '+(r.constraints.noInstall?'No installation':'No restriction recorded')]);
+      for (const a of f.restrictions) a.points.forEach((point,i)=>rows.push(['Restricted',scope+' / '+a.label,
+        ref(a.reference), JSON.stringify(point)+' px','Technician vertex '+(i+1)]));
+    }
+    rows.push(['Storey height',floorRecord.name,'Project setting',floorRecord.floorHeightM+' m','Assumption until field checked']);
   }
-  for (const r of b.rooms) rows.push(['Room',floor(r.floorId)+' / '+r.name,ref(r.constraints.notes),
-    r.constraints.noInstall?'No installation':'No restriction recorded','Technician drawing']);
   for (const q of b.requirements) rows.push(['Requirement',q.key+(q.floorId?' / '+floor(q.floorId):''),q.source+' · '+q.description,
     String(q.value??'unknown'),q.status+' · '+(q.quantityKind??q.priority)]);
   for (const n of b.networks) rows.push(['Network',n.name,ref(n.assumption),n.subnet,n.origin+' · confirm configuration']);
@@ -66,7 +84,7 @@ function evidenceTable(b: ProjectBundle, products: Map<string,Product>): Table {
   for (const a of b.annotations) rows.push([a.kind,floor(a.floorId)+' / '+a.label,ref(a.reference),
     a.kind==='restricted'?'No installation':(a.capacity??'unknown')+' cables','Technician drawing']);
   for (const c of b.connections) rows.push(['Cable group','C-'+c.id,ref(c.notes),
-    c.lengthOverrideM==null?'See schedule':c.lengthOverrideM+' m entered per cable',c.status+' · verify length separately']);
+    c.lengthOverrideM==null?'See schedule':c.lengthOverrideM+' m entered per cable',c.status+' · verify length separately '+baselineLabel(c)]);
   for (const r of b.racks) {
     if (r.productId) selected.add(r.productId);
     rows.push(['Rack',r.name,ref(r.reference),
@@ -88,7 +106,7 @@ function evidenceTable(b: ProjectBundle, products: Map<string,Product>): Table {
     const frame = !f || !s.frame ? 'frame unverified' : matchesFloor(s,f) ? 'frame matches' : 'frame mismatch';
     rows.push(['Wi-Fi',floor(s.floorId)+' / '+s.name,s.file?.originalName??'Missing file',
       s.measurements.length ? times.range : 'No structured readings',
-      s.synthetic?'Synthetic':s.measurements.length ? times.status+' · '+frame+' · '+times.dated+'/'+s.measurements.length+' dated' : 'Reference only']);
+      s.synthetic?'Synthetic':s.measurements.length ? times.status+' · '+frame+' · '+times.dated+'/'+s.measurements.length+' dated' : 'Reference only · '+frame]);
   }
   return {title:'Engineering evidence',columns:['Item','Scope','Source or field reference','Value or capture time','Basis and review'],rows,
     note:'Technician references are declarations. Confirm originals and revisions. Review prompts use 365 days for specifications and surveys, 30 days for prices and stock. Recheck after site changes regardless of age. Missing values remain unverified.'};
@@ -99,7 +117,7 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
   const { project, devices, connections, floors, annotations, racks, rooms, surveys } = bundle;
   const s = project.settings;
   const name = (id: string) => devices.find((d) => d.id === id)?.name ?? '?';
-  const validation = validate({ settings: s, budget: project.budget, floors, rooms, annotations, devices, connections, racks, networks: bundle.networks, requirements: bundle.requirements, surveys, catalog });
+  const validation = validate({ projectId: project.id, settings: s, budget: project.budget, floors, rooms, annotations, devices, connections, racks, networks: bundle.networks, requirements: bundle.requirements, surveys, catalog });
 
   const cableRows: Row[] = [];
   for (const c of connections) {
@@ -118,7 +136,7 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
       type ? CABLE_LABEL[type] : 'unknown', type ? type.startsWith('fiber')?'fiber':'copper' : 'unknown',
       len.perCableM ?? 'unknown', len.source, len.route.status,c.status,c.purpose,c.cableTypeSource,
       ...(['horizontal','vertical','drops','loops','slack'] as const).map(k=>parts?round(parts[k],2):'unknown'),
-      paths || 'none',len.assumptions.join(' '),
+      paths || 'none',[baselineLabel(c), ...len.assumptions].filter(Boolean).join(' ').trim(),
     ]);
   }
   const cableSchedule: Table = {
@@ -132,7 +150,7 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
   const ports: Table[] = devices.filter((d) => ['switch', 'router', 'firewall'].includes(d.type) && portsOf(d, products).length).map((d) => ({
     title: `Port allocation — ${d.name}`,
     columns: ['Port', 'Speed', 'Media', 'Role', 'PoE', 'Connected to', 'Remote port'],
-    rows: portTable(d, devices, connections, products).map((r) => [r.port.label, speedLabel(r.port.speedMbps), r.port.media, r.port.role, POE_LABEL[r.port.poe], r.peerName ?? '(free)', r.peerPort ?? '']),
+    rows: portTable(d, devices, connections, products).map((r) => [r.port.label, speedLabel(r.port.speedMbps), r.port.media, r.port.role, POE_LABEL[r.port.poe], r.duplicate ? 'CONFLICT — see cable schedule' : r.peerName ?? '(free)', r.duplicate ? 'multiple' : r.peerPort ?? '']),
   }));
 
   const poe = poeReports(devices, connections, products).filter((r) => r.loads.length || r.budgetW != null).map((r) => ({ report: r, name: name(r.deviceId) }));
@@ -148,12 +166,12 @@ export function buildReport(bundle: ProjectBundle, catalog: Product[]): ReportMo
     const structured = fs.filter((x) => !x.synthetic && x.measurements.length);
     const analysis = structured.length ? analyzeSurvey(structured[structured.length - 1], f, rooms, s) : null;
     const recs = analysis ? recommendAps(analysis, f, devices, structured[structured.length - 1].observedAps, s, bundle.requirements, floors.length) : [];
-    const img = fs.find((x) => !x.synthetic && x.interpretation);
+    const img = fs.find((x) => !x.synthetic && x.interpretation && x.frame && matchesFloor(x,f));
     if (img?.interpretation) recs.push(...recommendFromInterpretation(img.interpretation, img, f));
     const st = img?.interpretation ? interpretationStats(img.interpretation) : null;
     return {
       floorId: f.id, floorName: f.name, analysis, recommendations: recs,
-      surveys: fs.map((x) => ({ name: x.name, type: x.sourceType, synthetic: x.synthetic, points: x.measurements.length, note: x.sourceType === 'heatmap-image' ? 'Image only: inferred colours, no measurements' : x.sourceType === 'pdf-report' ? 'Stored for reference; contents not analysed' : structured.at(-1)?.id===x.id ? 'Selected for analysis. Check frame and coverage.' : 'Structured import' })),
+      surveys: fs.map((x) => ({ name: x.name, type: x.sourceType, synthetic: x.synthetic, points: x.measurements.length, note: x.sourceType === 'heatmap-image' ? (x.frame && matchesFloor(x,f) ? 'Image only: inferred colours, no measurements' : 'Alignment unverified. Re-import image.') : x.sourceType === 'pdf-report' ? 'Stored for reference; contents not analysed' : structured.at(-1)?.id===x.id ? 'Selected for analysis. Check frame and coverage.' : 'Structured import' })),
       imageSummary: st ? `Image-inferred (not measured): ~${st.weakPct}% of coloured area weak, ${st.mediumPct}% medium, ${st.strongPct}% strong; ${st.coveredPct}% of image covered by heatmap colours.` : null,
     };
   });

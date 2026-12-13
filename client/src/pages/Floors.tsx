@@ -1,3 +1,6 @@
+import { spanDifference } from '@shared/planEvidence.ts';
+import type { Span } from '@shared/types.ts';
+type Details = Pick<Span, 'method' | 'reference' | 'measuredOn'>;
 import { useEffect, useMemo, useState } from 'react';
 import type { Annotation, AnnotationKind, DeviceType, Floor, Pt, Room, RoomType } from '@shared/types.ts';
 import { useStore } from '../store.ts';
@@ -47,7 +50,7 @@ export function FloorsPage() {
   const [adding, setAdding] = useState(false);
   const [show, setShow] = useState({ rooms: true, devices: true, annotations: true });
 
-  useEffect(() => { setMeters(null); setDraft([]); setRubber(null); setCalib({ a: null, b: null }); }, [tool, floorId]);
+  useEffect(() => { setMeters(null); setDraft([]); setRubber(null); setCalib({ a: null, b: null }); }, [tool, floorId, floor?.previewName]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
@@ -88,14 +91,15 @@ export function FloorsPage() {
     setDraft([]);
   }
 
-  async function applyCalibration(reference: string) {
+  async function applyCalibration(details: Details, check: boolean) {
     if (!floor || !calib.a || !calib.b || !meters) return;
     const px = dist(calib.a, calib.b);
     if (px < 2) { say('The two points are too close together.', true); return; }
     try {
-      const f = await api.patchFloor(floor.id, { pxPerM: px / meters, scaleSource: 'calibrated', calibration: { a: calib.a, b: calib.b, meters, reference: reference.trim() } });
+      const span = { a: calib.a, b: calib.b, meters, ...details };
+      const f = await api.patchFloor(floor.id, check ? { dimensionCheck: span } : { calibration: span });
       updateFloor(f); setCalib({ a: null, b: null }); setMeters(null); setTool('select');
-      say(`Scale set: ${fmt(f.pxPerM, 2)} px per metre`);
+      say(check ? 'Independent check recorded for review' : `Scale set: ${fmt(f.pxPerM, 2)} px per metre`);
     } catch (e) { say((e as Error).message, true); }
   }
 
@@ -112,6 +116,7 @@ export function FloorsPage() {
   const onPlanDown = (p: Pt, _e: unknown, ctx: { startDrag: (m: (p: Pt) => void, e?: (p: Pt) => void) => void; k: number }) => {
     if (tool === 'select') { select(null); return false; }
     if (tool === 'calibrate') {
+      setMeters(null);
       setCalib((c) => (!c.a || (c.a && c.b) ? { a: p, b: null } : { ...c, b: p }));
       return true;
     }
@@ -141,7 +146,7 @@ export function FloorsPage() {
     return true;
   };
 
-  const Tbtn = ({ t, children }: { t: Tool; children: string }) => <button className={`btn sm${tool === t ? ' active' : ''}`} onClick={() => setTool(t)}>{children}</button>;
+  const Tbtn = ({ t, children }: { t: Tool; children: string }) => <button className={`btn sm${tool === t ? ' active' : ''}`} onClick={() => { if (t === "calibrate") select(null); setTool(t); }}>{children}</button>;
   const k0 = 1;
 
   return (
@@ -153,7 +158,7 @@ export function FloorsPage() {
           </select>
           <button className="btn sm" onClick={() => setAdding(true)}>+ Floor</button>
           <span className="sep" />
-          <Tbtn t="select">Select</Tbtn><Tbtn t="calibrate">Set scale</Tbtn><Tbtn t="room">Draw room</Tbtn>
+          <Tbtn t="select">Select</Tbtn><Tbtn t="calibrate">Set scale / check</Tbtn><Tbtn t="room">Draw room</Tbtn>
           <span className="sep" />
           <Tbtn t="restricted">Restricted</Tbtn><Tbtn t="tray">Tray</Tbtn><Tbtn t="conduit">Conduit</Tbtn><Tbtn t="existing-route">Existing route</Tbtn><Tbtn t="riser">Riser</Tbtn>
           <span className="sep" />
@@ -269,22 +274,28 @@ function AddFloor({ onClose }: { onClose: () => void }) {
   );
 }
 
-function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, reload }: { floor: Floor; calib: { a: Pt | null; b: Pt | null }; meters: number | null; setMeters: (n: number | null) => void; applyCalibration: (reference: string) => void; reload: () => Promise<void> }) {
+function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, reload }: { floor: Floor; calib: { a: Pt | null; b: Pt | null }; meters: number | null; setMeters: (n: number | null) => void; applyCalibration: (details: Details, check: boolean) => void; reload: () => Promise<void> }) {
   const bundle = useStore((s) => s.bundle)!;
   const updateFloor = useStore((s) => s.updateFloor);
   const [reference, setReference] = useState('');
-  useEffect(() => setReference(''), [floor.id, calib.a]);
+  const [method, setMethod] = useState('');
+  const [date, setDate] = useState('');
+  const [check, setCheck] = useState(false);
+  useEffect(() => {
+    setReference(''); setMethod(''); setDate('');
+    setCheck(!!floor.file && !!floor.calibration);
+  }, [floor.id, floor.file, floor.calibration, calib.a]);
   const removeFloor = useStore((s) => s.removeFloor);
   const say = useStore((s) => s.say);
   const [busy, setBusy] = useState(false);
   const save = async (patch: Partial<Floor>) => { try { updateFloor(await api.patchFloor(floor.id, patch)); } catch (e) { say((e as Error).message, true); } };
   const replace = async (file: File) => {
-    if (floor.pxPerM && !confirmAction('Replacing the plan resets the calibrated scale. Continue?')) return;
+    if (!confirmAction('The prior plan and scale will be archived. Recalibrate and recheck all existing rooms, restrictions, devices and surveys against the new plan. Continue?')) return;
     setBusy(true);
     try { await uploadPlan(bundle.project.id, file, { name: floor.name, level: floor.level }, floor.id); await reload(); say('Plan replaced'); } catch (e) { say((e as Error).message, true); } finally { setBusy(false); }
   };
   const del = async () => {
-    if (!confirmAction(`Delete ${floor.name}, its rooms, annotations and surveys? Devices placed on it become unplaced.`)) return;
+    if (!confirmAction(`Delete ${floor.name}, its plan history, rooms, annotations and surveys? Devices placed on it become unplaced.`)) return;
     try { await api.deleteFloor(floor.id); removeFloor(floor.id); await reload(); } catch (e) { say((e as Error).message, true); }
   };
   const px = calib.a && calib.b ? dist(calib.a, calib.b) : null;
@@ -305,12 +316,27 @@ function FloorInspector({ floor, calib, meters, setMeters, applyCalibration, rel
           ? <div className="notice info">Scale set: <strong>{fmt(floor.pxPerM, 2)}</strong> px per metre{floor.calibration && <> (from {fmt(floor.calibration.meters, 2)} m reference)</>}.</div>
           : <div className="notice">Not calibrated. Distances, areas, cable lengths and Wi-Fi radii are <strong>unknown</strong> until you set the scale: use <em>Set scale</em>, click two points on a known dimension, and enter the real distance.</div>}
         {calib.a && !calib.b && <div className="small muted">Point A set. Click the second point.</div>}
-        {floor.calibration && <div className="small">Scale reference · {floor.calibration.reference || 'unknown'}</div>}
-        {px != null && <Field label="Scale reference (record ID and date)"><input className="input" value={reference} maxLength={240} onChange={e=>setReference(e.target.value)}/></Field>}
+        {floor.calibration && floor.pxPerM && <div className="small">Technician scale · {floor.calibration.reference || 'unknown source'} · {floor.calibration.method || 'unknown method'} · {floor.calibration.measuredOn || 'undated'}. Accuracy unverified.
+          <div>Calculated image extent {fmt(floor.widthPx * floor.alignment.scale / floor.pxPerM!, 3)} × {fmt(floor.heightPx * floor.alignment.scale / floor.pxPerM!, 3)} m including margins</div></div>}
+        {floor.history?.length ? <div className="small">{floor.history.length} prior snapshots in evidence exports. Recheck overlays after plan changes.</div> : null}
+        {floor.calibration && !floor.checks?.length && <div className="small">No independent checks. Use Set scale / check on another span.</div>}
+        {floor.checks?.map((c,i) => {
+          const result = spanDifference(floor.pxPerM, c);
+          return <div key={i} className="notice info">{c.reference} · {c.method} · {c.measuredOn}<br/>
+            Independent {c.meters} m · {result ? `calculated ${result.calculated} m · difference ${result.difference} m` : 'unknown'} · Unverified</div>;
+        })}
+        {px != null && <>
+          {floor.file && floor.calibration && <Field label="Record as"><select className="input" value={check?'check':'scale'} onChange={e=>setCheck(e.target.value==='check')}>
+            <option value="check">Independent measurement</option><option value="scale">Replace scale and archive checks</option>
+          </select></Field>}
+          <Field label="Measurement method"><input className="input" value={method} maxLength={120} onChange={e=>setMethod(e.target.value)}/></Field>
+          <Field label="Collection date"><input className="input" type="date" value={date} onChange={e=>setDate(e.target.value)}/></Field>
+        </>}
+        {px != null && <Field label="Measurement source / record ID"><input className="input" value={reference} maxLength={240} onChange={e=>setReference(e.target.value)}/></Field>}
         {px != null && (
           <div className="row" style={{ marginTop: 6 }}>
-            <div style={{ flex: 1 }}><Field label={`Real distance between points (m) — ${fmt(px, 1)} px`}><NumInput value={meters} min={0.01} onChange={setMeters} /></Field></div>
-            <button className="btn primary" disabled={!meters} onClick={()=>applyCalibration(reference)}>Apply</button>
+            <div style={{ flex: 1 }}><Field label={`Real distance between points (m) — ${fmt(px, 1)} px`}><input aria-label="Span in metres" className="input" type="number" min="0" step="any" onChange={e=>setMeters(e.target.valueAsNumber > 0 ? e.target.valueAsNumber : null)} /></Field></div>
+            <button className="btn primary" disabled={!meters || (check && (!reference.trim() || !method.trim() || !date))} onClick={()=>applyCalibration({reference, method, measuredOn: date || undefined}, check)}>{check?'Save check':'Apply'}</button>
           </div>
         )}
         <h4 style={{ margin: '12px 0 6px' }}>Plan file</h4>

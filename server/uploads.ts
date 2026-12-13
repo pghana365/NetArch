@@ -36,9 +36,15 @@ export function removeFiles(names: string[]) {
   }
 }
 
+export class ImageInputError extends Error {
+  constructor(public status: 400 | 413, message: string) { super(message); }
+}
+
 export function dimensions(buf: Buffer): { width: number; height: number } {
-  const d = imageSize(buf);
-  if (!d.width || !d.height) throw new Error('Could not read image dimensions');
-  if (d.width * d.height > 120_000_000) throw new Error('Image is too large (over 120 megapixels)');
+  const unreadable = new ImageInputError(400, 'Could not read image dimensions. Check the file or re-export as PNG or JPEG.');
+  let d;
+  try { d = imageSize(buf); } catch { throw unreadable; }
+  if (!d.width || !d.height) throw unreadable;
+  if (d.width * d.height > 120_000_000) throw new ImageInputError(413, 'Image is too large (over 120 megapixels). Upload a smaller copy and retain the original.');
   return { width: d.width, height: d.height };
 }

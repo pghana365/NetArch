@@ -1,14 +1,17 @@
+import { insidePlan, spanDifference } from '../shared/planEvidence.ts';
+import { dist as spanLength } from '../shared/geometry.ts';
+import type { Room, Annotation } from '../shared/types.ts';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import { ZodError } from 'zod';
 import * as db from './db.ts';
 import { UPLOAD_DIR } from './db.ts';
-import { MIME, dimensions, removeFiles, sniff, storeFile, upload } from './uploads.ts';
+import { ImageInputError, MIME, dimensions, removeFiles, sniff, storeFile, upload } from './uploads.ts';
 import { collectionSchemas, floorPatchS, productS, projectInS, surveyPatchS } from './schemas.ts';
 import { aiConfig, aiConfigured, explain, extractRequirements } from './ai.ts';
-import { COLLECTION_NAMES, DEFAULT_SETTINGS, type CollectionName, type Floor, type Product, type Survey } from '../shared/types.ts';
-import { parseSurveyCsv, parseSurveyJson } from '../shared/wifi.ts';
+import { COLLECTION_NAMES, DEFAULT_SETTINGS, type CollectionName, type Connection, type Floor, type Product, type Survey } from '../shared/types.ts';
+import { frameFor, parseSurveyCsv, parseSurveyJson } from '../shared/wifi.ts';
 import { floorBounds } from '../shared/geometry.ts';
 import { buildReport, costTable, equipmentTable, racksTable, toCsv, validationTable } from '../shared/report.ts';
 import { renderPdf } from './pdf.ts';
@@ -68,6 +71,14 @@ export function createApp() {
     res.status(204).end();
   });
 
+  function archiveFloor(f: Floor) {
+    const { history = [], ...record } = f;
+    const rooms = db.listCollection<Room>('rooms', f.projectId).filter(r => r.floorId === f.id);
+    const restrictions = db.listCollection<Annotation>('annotations', f.projectId)
+      .filter(r => r.floorId === f.id && r.kind === 'restricted');
+    return [...history, { ...record, archivedAt: new Date().toISOString(), rooms, restrictions }];
+  }
+
   A.put('/projects/:pid/collections/:name', (req, res) => {
     needProject(req);
     const name = String(req.params.name) as CollectionName;
@@ -81,6 +92,24 @@ export function createApp() {
       if (it.projectId !== pid(req)) throw bad('Item belongs to another project');
       if (ids.has(it.id)) throw bad(`Duplicate id ${it.id}`);
       ids.add(it.id);
+    }
+    // Collection PUT replaces every record. Preserve a captured baseline even for older clients.
+    if (name === 'connections') {
+      const previous = new Map(db.listCollection<Connection>('connections', pid(req)).map(c => [c.id, c]));
+      for (const c of items as Connection[]) {
+        const old = previous.get(c.id);
+        if (old?.preOverrideM !== undefined) c.preOverrideM = old.preOverrideM;
+        else if (old?.lengthOverrideM != null) c.preOverrideM = null;
+      }
+    }
+    if (name === 'rooms' || name === 'annotations') {
+      const incoming = new Map((items as (Room | Annotation)[]).map(r => [r.id, r]));
+      const changed = new Set(db.listCollection<Room | Annotation>(name, pid(req))
+        .filter(r => (!('kind' in r) || r.kind === 'restricted') && JSON.stringify(r) !== JSON.stringify(incoming.get(r.id)))
+        .map(r => r.floorId));
+      for (const f of db.listFloors(pid(req))) {
+        if (changed.has(f.id)) db.saveFloor({ ...f, history: archiveFloor(f) });
+      }
     }
     db.replaceCollection(name, pid(req), items as { id: string }[]);
     res.json({ saved: items.length });
@@ -128,16 +157,42 @@ export function createApp() {
     if (!f) throw notFound('Floor not found');
     const plan = ingestPlan(req);
     if (!plan) throw bad('No file uploaded');
-    removeFiles([f.file?.storedName, f.previewName].filter((x): x is string => !!x));
-    const next: Floor = { ...f, file: plan.file, previewName: plan.previewName, widthPx: plan.width, heightPx: plan.height, pxPerM: null, scaleSource: null, calibration: null };
+
+    const next: Floor = { ...f, history: archiveFloor(f), checks: [], file: plan.file, previewName: plan.previewName, widthPx: plan.width, heightPx: plan.height, pxPerM: null, scaleSource: null, calibration: null };
     db.saveFloor(next);
     res.json(next);
   });
   A.patch('/floors/:fid', (req, res) => {
     const f = db.getFloor(String(req.params.fid));
     if (!f) throw notFound('Floor not found');
-    const patch = floorPatchS.parse(req.body);
-    const next: Floor = { ...f, ...patch, alignment: patch.alignment ?? f.alignment, calibration: patch.calibration === undefined ? f.calibration : patch.calibration, pxPerM: patch.pxPerM === undefined ? f.pxPerM : patch.pxPerM, scaleSource: patch.scaleSource === undefined ? f.scaleSource : patch.scaleSource } as Floor;
+    const { dimensionCheck, ...patch } = floorPatchS.parse(req.body);
+    const next: Floor = { ...f, ...patch };
+    const moved = (['x','y','scale','rotationDeg'] as const).some(k => next.alignment[k] !== f.alignment[k]);
+    const changing = patch.calibration !== undefined || patch.pxPerM !== undefined || patch.scaleSource !== undefined;
+    const span = dimensionCheck ?? patch.calibration;
+    if (span && (spanLength(span.a, span.b) < 2 || !insidePlan(next, span.a) || !insidePlan(next, span.b)))
+      throw bad('Select two points on the plan at least two canvas pixels apart.');
+    if (dimensionCheck) {
+      const c = f.calibration, d = dimensionCheck;
+      if (changing || moved || !f.file || !c || !spanDifference(f.pxPerM, d))
+        throw bad('Calibrate the uploaded plan before recording a separate check.');
+      if ((!spanLength(c.a,d.a) && !spanLength(c.b,d.b)) || (!spanLength(c.a,d.b) && !spanLength(c.b,d.a)))
+        throw bad('Use a different span from the calibration baseline.');
+      next.checks = [...(f.checks ?? []), d];
+    }
+    if (changing || moved) {
+      const c = patch.calibration;
+      const scale = c ? spanLength(c.a,c.b) / c.meters : null;
+      if (changing && (c === undefined || (c && (!scale || !Number.isFinite(scale))) ||
+          (patch.pxPerM !== undefined && patch.pxPerM !== scale) ||
+          (patch.scaleSource !== undefined && patch.scaleSource !== (c ? 'calibrated' : null))))
+        throw bad('Scale must match the two-point calibration in metres.');
+      if (f.calibration || f.pxPerM || moved) next.history = archiveFloor(f);
+      next.calibration = c ?? null;
+      next.pxPerM = scale;
+      next.scaleSource = c ? 'calibrated' : null;
+      next.checks = [];
+    }
     db.saveFloor(next);
     res.json(next);
   });
@@ -173,7 +228,7 @@ export function createApp() {
       const dim = dimensions(f.buffer);
       const stored = storeFile(f.buffer, kind);
       const k = b.w / dim.width;
-      sv = { ...base, sourceType: 'heatmap-image', file: { originalName: f.originalname.slice(0, 200), storedName: stored, mime: MIME[kind], size: f.size }, measurements: [], imageW: dim.width, imageH: dim.height, alignment: { x: floor.alignment.x, y: floor.alignment.y, scale: k, rotationDeg: floor.alignment.rotationDeg, opacity: 0.6 }, parseNotes: ['Heatmap IMAGE: no measurement values or coordinates can be extracted. Align it to the floor plan; analysis is limited to colour-based interpretation, which is inferred, not measured.'] };
+      sv = { ...base, frame: frameFor(floor,'px'), sourceType: 'heatmap-image', file: { originalName: f.originalname.slice(0, 200), storedName: stored, mime: MIME[kind], size: f.size }, measurements: [], imageW: dim.width, imageH: dim.height, alignment: { x: floor.alignment.x, y: floor.alignment.y, scale: k, rotationDeg: floor.alignment.rotationDeg, opacity: 0.6 }, parseNotes: ['Heatmap IMAGE: no measurement values or coordinates can be extracted. Align it to the floor plan; analysis is limited to colour-based interpretation, which is inferred, not measured.'] };
     } else if (kind === 'pdf') {
       const stored = storeFile(f.buffer, 'pdf');
       sv = { ...base, sourceType: 'pdf-report', file: { originalName: f.originalname.slice(0, 200), storedName: stored, mime: MIME.pdf, size: f.size }, measurements: [], imageW: 0, imageH: 0, alignment: { x: 0, y: 0, scale: 1, rotationDeg: 0, opacity: 1 }, parseNotes: ['PDF report stored for reference. Its contents are NOT analysed: export the heatmap as an image or the measurements as CSV/JSON for analysis.'] };
@@ -235,7 +290,9 @@ export function createApp() {
   A.get('/projects/:pid/reports/:kind', async (req, res) => {
     const bundle = db.getBundle(pid(req));
     if (!bundle) throw notFound('Project not found');
-    const m = buildReport(bundle, db.listProducts());
+    const catalog = db.listProducts();
+    if (req.params.kind === 'pilot-inputs') return res.json({project:bundle,catalog});
+    const m = buildReport(bundle, catalog);
     const kind = String(req.params.kind);
     const safe = bundle.project.name.replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '_').slice(0, 60) || 'project';
     const csv = (t: Parameters<typeof toCsv>[0], n: string) => {
@@ -287,7 +344,7 @@ export function createApp() {
 
   app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
     if (err instanceof ZodError) return void res.status(400).json({ error: 'Validation failed', details: err.issues.map((i) => `${i.path.join('.')}: ${i.message}`).slice(0, 10) });
-    if (err instanceof HttpError) return void res.status(err.status).json({ error: err.message });
+    if (err instanceof HttpError || err instanceof ImageInputError) return void res.status(err.status).json({ error: err.message });
     if ((err as { code?: string })?.code === 'LIMIT_FILE_SIZE') return void res.status(413).json({ error: 'File is too large' });
     if ((err as { name?: string })?.name === 'MulterError') return void res.status(400).json({ error: (err as Error).message });
     if ((err as { type?: string })?.type === 'entity.too.large') return void res.status(413).json({ error: 'Request body too large' });

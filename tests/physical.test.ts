@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest';
 import { DEFAULT_SETTINGS as settings, type Device, type Connection, type Floor, type Annotation, type Rack } from '../shared/types.ts';
-import { estimateLength } from '../shared/cabling.ts';
+import { buildEquipmentList, baselineLabel, lengthEdit, estimateLength } from '../shared/cabling.ts';
 import { rackSummary, autoPlaceRack } from '../shared/racks.ts';
 import { validate } from '../shared/validation.ts';
 import { annotationS, rackS, connectionS } from '../server/schemas.ts';
@@ -156,4 +156,72 @@ it('does not pass a powered link on unverified custom specifications alone',()=>
   const rows=run([1]);
   expect(rows.some(x=>x.rule==='PW-BUDGET' && x.status==='pass')).toBe(false);
   expect(rows.some(x=>x.rule==='PW-STANDARD' && x.status==='unverified')).toBe(true);
+});
+
+it('keeps the first estimate across corrections, clearing and recalculation',()=>{
+  const before=estimate();
+  const entered={...c,...lengthEdit(c,20,before)};
+  const cleared={...entered,...lengthEdit(entered,null,estimate(entered))};
+  const revised={...cleared,...lengthEdit(cleared,30,estimate({},[]))};
+  expect(revised.preOverrideM).toBe(before.perCableM);
+  expect(baselineLabel(revised)).toContain('estimate minus entry -12.2 m');
+  expect(estimate(revised).perCableM).toBe(30);
+});
+
+it('never reconstructs an absent or legacy baseline from later geometry',()=>{
+  for (const original of [{...c,lengthOverrideM:10},c]) {
+    const edited={...original,...lengthEdit(original,15,original.lengthOverrideM?estimate():null)};
+    expect(edited.preOverrideM).toBeNull();
+    expect(baselineLabel(edited)).toContain('unknown');
+    expect(lengthEdit({...edited,lengthOverrideM:null},20,estimate())).not.toHaveProperty('preOverrideM');
+  }
+});
+
+const audit=(items:Device[],links:Connection[],racks:Rack[]=[])=>validate({settings,budget:null,devices:items,
+  connections:links,floors:[floor()],rooms:[],annotations:[],racks,requirements:[],catalog:[],surveys:[]});
+
+it('rejects missing floors and floors owned by another project',()=>{
+  for (const change of [{floorId:'gone'},{projectId:'other'}])
+    expect(audit([{...source,...change}],[])).toContainEqual(expect.objectContaining({rule:'PH-REFERENCE',status:'fail'}));
+});
+
+it('excludes dangling hops and self-links from connectivity',()=>{
+  const internet=mkDev('wan','internet',null);
+  const results=audit([source,internet],[{...link,bDeviceId:'gone'},{...link,aDeviceId:'wan',bDeviceId:'gone'},
+    {...link,bDeviceId:source.id}]);
+  expect(results.map(r=>r.rule)).toEqual(expect.arrayContaining(['CN-SELF','CN-DISCONNECTED']));
+});
+
+it('rejects excess port assignments and counts both ends for power delivery',()=>{
+  expect(audit([source,powered],[{...link,bPorts:[1,2]}])).toContainEqual(expect.objectContaining({rule:'CN-EXCESS',status:'fail'}));
+});
+
+it('rejects an individual device mounted twice even at distinct U positions',()=>{
+  const single={...rack,items:rack.items.slice(0,1)};
+  const results=audit(mounted,[],[single,{...single,id:'other',items:[{deviceId:'a',uStart:2}]}]);
+  expect(results.filter(r=>r.rule==='PH-RACK' && r.status==='fail')).toHaveLength(2);
+});
+
+it('keeps distinct SKUs and custom overrides separate in the purchase list',()=>{
+  const items=[{...source,sku:'a'},{...source,id:'b',sku:'b'},{...source,id:'c',sku:'b',customSpecs:{}}];
+  expect(buildEquipmentList(items,new Map(),[],settings.currency)).toHaveLength(3);
+});
+it('counts AP units within grouped rows against controller capacity',()=>{
+  const controller=mkDev('controller','controller',null,{customSpecs:{controllerFamily:'test',maxAps:1}});
+  const group={...powered,quantity:2,customSpecs:{controllerFamily:'test'}};
+  expect(audit([controller,group],[]).some(r=>r.rule==='HW-AP-LIMIT')).toBe(true);
+});
+
+it('requires renewed route confirmation after a plan or baseline change at identical scale',()=>{
+  const signed={...c,pathIds:['tray'],routeProof:estimate({pathIds:['tray']}).route.signature};
+  for (const f of [floor({previewName:'replacement.png'}),floor({calibration:{a:tray.points[0],b:tray.points[2],meters:10}})])
+    expect(estimateLength(signed,devices,[f],[tray],settings).route.status).toBe('manual');
+});
+
+it('withholds a route pass when port assignments are incomplete',()=>{
+  const manual={...c,notes:'test record',pathIds:['tray']};
+  const signed={...manual,routeProof:estimate(manual).route.signature};
+  const results=validate({settings,budget:null,devices,connections:[signed],floors:[floor()],rooms:[],
+    annotations:[tray],racks:[],requirements:[],catalog:[],surveys:[]});
+  expect(results.find(r=>r.rule==='PH-ROUTE')?.status).toBe('unverified');
 });

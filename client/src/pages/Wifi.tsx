@@ -33,6 +33,7 @@ export function WifiPage() {
   const [target, setTarget] = useState({ id: '', ssid: '', baseline: '' });
   const ssid = target.id === sv?.id ? target.ssid : '';
   const baseline = target.id === sv?.id ? surveys.find(s => s.id === target.baseline) : undefined;
+  const staleImage = sv?.sourceType === 'heatmap-image' && (!floor || !sv.frame || !matchesFloor(sv,floor));
   const settings = bundle.project.settings;
   const networks = useMemo(() => [...new Set(sv?.measurements.flatMap(m => m.ssid ? [m.ssid] : []))], [sv]);
   const comparison = useMemo(() => baseline && sv && floor && activeBand !== 'all' && ssid
@@ -98,11 +99,11 @@ export function WifiPage() {
         >
           {({ k }) => (
             <g>
-              {sv?.sourceType === 'heatmap-image' && sv.file && show.image && (
+              {sv?.sourceType === 'heatmap-image' && sv.file && !staleImage && show.image && (
                 <image href={fileUrl(sv.file.storedName)} width={sv.imageW} height={sv.imageH} opacity={sv.alignment.opacity} preserveAspectRatio="none"
                   transform={`translate(${sv.alignment.x} ${sv.alignment.y}) rotate(${sv.alignment.rotationDeg}) scale(${sv.alignment.scale})`} />
               )}
-              {sv?.interpretation && show.heat && sv.interpretation.cells.split('').map((c, i) => {
+              {sv?.interpretation && !staleImage && show.heat && sv.interpretation.cells.split('').map((c, i) => {
                 if (c === 'N') return null;
                 const it = sv.interpretation!;
                 const p0 = surveyImageToCanvas({ x: (i % it.cols) * (it.imageW / it.cols), y: Math.floor(i / it.cols) * (it.imageH / it.rows) }, sv.alignment);
@@ -200,7 +201,8 @@ export function WifiPage() {
                 </>
               )}
 
-              {sv.sourceType === 'heatmap-image' && (
+              {staleImage && <div className="notice">Plan alignment unavailable or outdated. Re-import and align this heatmap to use it.</div>}
+              {sv.sourceType === 'heatmap-image' && !staleImage && (
                 <>
                   <h4 style={{ margin: '10px 0 6px' }}>Align image to the plan</h4>
                   <div className="grid2">
@@ -219,7 +221,7 @@ export function WifiPage() {
               )}
 
               <h4 style={{ margin: '12px 0 6px' }}>AP recommendations ({recs.length})</h4>
-              {recs.length === 0 ? <div className="muted small">{analysis || sv.interpretation ? 'No weak regions that justify a recommendation.' : 'Nothing to recommend from this file.'}</div> : recs.map((r) => (
+              {recs.length === 0 ? <div className="muted small">{staleImage ? 'Recommendations withheld pending alignment.' : analysis || sv.interpretation ? 'No weak regions that justify a recommendation.' : 'Nothing to recommend from this file.'}</div> : recs.map((r) => (
                 <div key={r.id} className="card" style={{ marginBottom: 6 }}><div className="cb small">
                   <Badge kind={r.kind === 'add-ap' ? 'fail' : 'warning'}>{r.kind.replace(/-/g, ' ')}</Badge> <Badge kind={r.basis === 'measured' ? 'meas' : 'est'}>{sv.synthetic ? 'synthetic' : r.basis}</Badge> <span className="faint">confidence {r.confidence}</span>
                   <div style={{ marginTop: 4 }}>{r.reason}</div>{r.weakPoints != null && <div className="faint">{r.weakPoints} weak points{r.areaM2 != null ? ` · ~${fmt(r.areaM2, 0)} m²` : ''}</div>}

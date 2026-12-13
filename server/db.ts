@@ -74,10 +74,18 @@ export function updateProject(id: string, p: Omit<Project, 'id' | 'createdAt' | 
     if (building) db.prepare('UPDATE buildings SET name=?,building_type=?,floor_count=?,info=? WHERE project_id=?').run(building.name, building.buildingType, building.floorCount, building.info, id);
   });
 }
+function floorUploads(f: Floor) {
+  const names = new Set<string>();
+  for (const version of [...(f.history ?? []), f]) {
+    if (version.file) names.add(version.file.storedName);
+    if (version.previewName) names.add(version.previewName);
+  }
+  return [...names];
+}
 export function deleteProject(id: string): string[] {
   // collect uploaded files so they can be removed from disk
   const files = new Set<string>();
-  for (const r of db.prepare('SELECT data FROM floors WHERE project_id = ?').all(id) as any[]) { const f = parse<Floor>(r.data); if (f.file) files.add(f.file.storedName); if (f.previewName) files.add(f.previewName); }
+  for (const r of db.prepare('SELECT data FROM floors WHERE project_id = ?').all(id) as any[]) { for (const name of floorUploads(parse<Floor>(r.data))) files.add(name); }
   for (const r of db.prepare('SELECT data FROM surveys WHERE project_id = ?').all(id) as any[]) { const s = parse<Survey>(r.data); if (s.file) files.add(s.file.storedName); }
   db.prepare('DELETE FROM projects WHERE id = ?').run(id);
   return [...files];
@@ -96,9 +104,7 @@ export const saveFloor = (f: Floor) => {
   touchProject(f.projectId);
 };
 export function deleteFloor(f: Floor): string[] {
-  const files: string[] = [];
-  if (f.file) files.push(f.file.storedName);
-  if (f.previewName && f.previewName !== f.file?.storedName) files.push(f.previewName);
+  const files = floorUploads(f);
   tx(() => {
     for (const s of listSurveys(f.projectId).filter((x) => x.floorId === f.id)) { if (s.file) files.push(s.file.storedName); db.prepare('DELETE FROM surveys WHERE id = ?').run(s.id); }
     db.prepare("DELETE FROM rooms WHERE project_id = ? AND json_extract(data,'$.floorId') = ?").run(f.projectId, f.id);

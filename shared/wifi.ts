@@ -58,7 +58,7 @@ function radioError(m: Record<string, unknown>): string | null {
   return null;
 }
 
-function frameFor(f: Floor, unit: 'px' | 'm'): NonNullable<Survey['frame']> {
+export function frameFor(f: Floor, unit: 'px' | 'm'): NonNullable<Survey['frame']> {
   return { plan: f.previewName, width: f.widthPx, height: f.heightPx,
     pixelsPerMetre: unit === 'm' && f.pxPerM ? f.pxPerM / f.alignment.scale : null };
 }
@@ -441,7 +441,8 @@ export function interpretationStats(it: ImageInterpretation) {
   return { strongPct: colored ? round((c('S') / colored) * 100, 0) : 0, mediumPct: colored ? round((c('M') / colored) * 100, 0) : 0, weakPct: colored ? round((c('W') / colored) * 100, 0) : 0, coveredPct: round((colored / n) * 100, 0) };
 }
 
-export function recommendFromInterpretation(it: ImageInterpretation, sv: Survey, _f: Floor): ApRecommendation[] {
+export function recommendFromInterpretation(it: ImageInterpretation, sv: Survey, f: Floor): ApRecommendation[] {
+  if (!sv.frame || !matchesFloor(sv,f)) return [];
   const recs: ApRecommendation[] = [];
   const seen = new Set<number>();
   const cells = it.cells;

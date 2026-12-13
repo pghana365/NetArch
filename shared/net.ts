@@ -37,6 +37,9 @@ export function checkNetworks(nets: LogicalNetwork[], hostsOf: (n: LogicalNetwor
     const gi = gatewayInside(n.subnet, n.gateway);
     if (n.gateway && gi === false) out.push({ networkId: n.id, level: 'fail', message: `${n.name}: gateway ${n.gateway} is outside ${n.subnet}.` });
     if (n.gateway && gi === null) out.push({ networkId: n.id, level: 'fail', message: `${n.name}: gateway "${n.gateway}" is not a valid IPv4 address.` });
+    const address = ipToInt(n.gateway);
+    if (c.prefix < 31 && (address === c.base || address === c.base + c.size - 1))
+      out.push({ networkId: n.id, level: 'fail', message: `${n.name}: gateway ${n.gateway} is the network or broadcast address of ${n.subnet}.` });
     const need = hostsOf(n);
     if (need > usableHosts(c)) out.push({ networkId: n.id, level: 'fail', message: `${n.name}: ${need} hosts assigned but ${n.subnet} has only ${usableHosts(c)} usable addresses.` });
   }

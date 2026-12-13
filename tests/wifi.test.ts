@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_SETTINGS as settings, type Floor, type Survey } from '../shared/types.ts';
 import { newRequirement } from '../shared/requirements.ts';
 import { analyzeSurvey, compareSurveys, matchesFloor, parseSurveyCsv, parseSurveyJson,
-  planToCanvas, recommendAps, surveyImageToCanvas } from '../shared/wifi.ts';
+  planToCanvas, recommendAps, recommendFromInterpretation, surveyImageToCanvas } from '../shared/wifi.ts';
 
 // Synthetic regression fixtures only. No inference of real-world RF accuracy.
 const floor: Floor = {
@@ -130,4 +130,11 @@ it('does not pass coverage on undated partial readings',async()=>{
     floors:[floor],rooms:[],annotations:[],racks:[],requirements:[],catalog:[],surveys:[sv]});
   for(const rule of ['WF-NODATA','WF-EVIDENCE','WF-WEAK'])
     expect(rows).toContainEqual(expect.objectContaining({rule,status:'unverified'}));
+});
+
+it('withholds colour recommendations after plan replacement',()=>{
+  const sv={...survey([sample(2,2)]),sourceType:'heatmap-image' as const,measurements:[]};
+  const itp={cols:2,rows:2,cells:'WWWW',legend:'warm-strong' as const,imageW:100,imageH:100,note:''};
+  expect(recommendFromInterpretation(itp,sv,floor)).toHaveLength(1);
+  expect(recommendFromInterpretation(itp,sv,{...floor,previewName:'changed.png'})).toEqual([]);
 });

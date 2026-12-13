@@ -16,6 +16,19 @@ export interface LengthEstimate {
   parts: { horizontal: number; vertical: number; drops: number; loops: number; slack: number } | null;
 }
 
+export function lengthEdit(c: Connection, value: number | null, displayed: LengthEstimate | null) {
+  const edit: Partial<Connection> = { lengthOverrideM: value };
+  if (c.preOverrideM === undefined && (value != null || c.lengthOverrideM != null))
+    edit.preOverrideM = c.lengthOverrideM == null && displayed?.source === 'estimate' ? displayed.perCableM : null;
+  return edit;
+}
+
+export function baselineLabel(c: Connection) {
+  if (c.preOverrideM == null) return c.preOverrideM === null || c.lengthOverrideM != null ? 'Pre-override estimate unknown' : '';
+  const delta = c.lengthOverrideM == null ? '' : ' · estimate minus entry ' + round(c.preOverrideM - c.lengthOverrideM, 4) + ' m';
+  return 'Pre-override estimate ' + c.preOverrideM + ' m' + delta;
+}
+
 export function estimateLength(c: Connection, devices: Device[], floors: Floor[], annotations: Annotation[], s: ProjectSettings, site: Site = {}): LengthEstimate {
   const route = routeCable(c,devices,floors,annotations,site);
   const assumptions = [...route.notes];
@@ -100,7 +113,7 @@ export interface EquipmentLine {
 }
 
 export function specsSummary(p: Product | null, d?: Device, products?: ProductMap): string {
-  const sp = p?.specs ?? (d && products ? specsOf(d, products) : {});
+  const sp = d && products ? specsOf(d, products) : p?.specs ?? {};
   const parts: string[] = [];
   if (sp.portGroups?.length) parts.push(sp.portGroups.map((g) => `${g.count}×${speedLabel(g.speedMbps)} ${g.media === 'fiber' ? 'SFP' : 'RJ45'}${g.poe !== 'none' ? ' PoE(' + g.poe + ')' : ''}`).join(' + '));
   if (sp.poeBudgetW != null) parts.push(`PoE budget ${sp.poeBudgetW} W`);
@@ -140,12 +153,12 @@ export function buildEquipmentList(devices: Device[], products: ProductMap, rack
     if (d.type === 'internet') continue;
     if (d.status === 'existing' || d.status === 'reuse') continue; // existing/reused hardware is not purchased
     const p = productOf(d, products);
-    const key = p ? `p:${p.id}` : `c:${d.type}:${d.manufacturer}:${d.model}:${d.endpointKind ?? ''}`;
+    const key = JSON.stringify([d.type,d.endpointKind,d.productId,p ? null : [d.manufacturer,d.model,d.sku],d.customSpecs]);
     const isEndpoint = d.type === 'endpoint';
     add(key, {
       key, name: p ? `${p.manufacturer} ${p.model}` : d.model ? `${d.manufacturer} ${d.model}` : `Unspecified ${d.type}${d.endpointKind ? ' (' + d.endpointKind + ')' : ''}`,
       category: isEndpoint ? `endpoint (customer-supplied)` : d.type, manufacturer: p?.manufacturer ?? d.manufacturer, model: p?.model ?? d.model, sku: p?.sku ?? d.sku,
-      product: p, ...(isEndpoint ? { unitPrice: null, currency: null, priceNote: 'Customer-supplied endpoint — not costed' } : priceOf(p)), specsSummary: specsSummary(p, d, products),
+      product: p, ...(isEndpoint ? { unitPrice: null, currency: null, priceNote: 'Customer-supplied endpoint — not costed' } : priceOf(p)), specsSummary: (d.customSpecs ? 'Unverified overrides · ' : '') + specsSummary(p, d, products),
     }, d.quantity, d.name);
   }
   for (const r of racks) {

@@ -37,9 +37,15 @@ export const projectInS = z.object({
   building: z.object({ name: str(200).default(''), buildingType: str(100).default(''), floorCount: z.number().int().min(1).max(200).default(1), info: str(5000).default('') }).optional(),
 });
 
+const span = z.object({
+  reference: str(240).trim().optional(), method: str(120).trim().optional(), measuredOn: checked.optional(),
+  a: pt, b: pt, meters: num.positive(), unit: z.literal('m').optional(),
+});
+
 export const floorPatchS = z.object({
   name: str(100).min(1).optional(), level: z.number().int().min(-20).max(200).optional(), pxPerM: num.positive().nullable().optional(),
-  scaleSource: z.enum(['calibrated']).nullable().optional(), calibration: z.object({ reference: str(240).optional(), a: pt, b: pt, meters: num.positive() }).nullable().optional(),
+  scaleSource: z.enum(['calibrated']).nullable().optional(), calibration: span.nullable().optional(),
+  dimensionCheck: span.extend({ reference: str(240).trim().min(1), method: str(120).trim().min(1), measuredOn: checked }).optional(),
   floorHeightM: num.positive().max(30).optional(),
   alignment: z.object({ x: num, y: num, scale: num.positive().max(100), rotationDeg: num.min(-360).max(360), opacity: num.min(0).max(1) }).optional(),
 });
@@ -64,6 +70,7 @@ export const connectionS = z.object({
   id, projectId: id, aDeviceId: id, bDeviceId: id, count: z.number().int().min(1).max(10000), aPorts: z.array(z.number().int().min(1).max(10000)).max(10000), bPorts: z.array(z.number().int().min(1).max(10000)).max(10000),
   cableType: z.enum(['cat5e', 'cat6', 'cat6a', 'fiber-mm', 'fiber-sm']).nullable(), cableTypeSource: z.enum(['technician', 'suggested']), cableRationale: str(), mediaPref: z.enum(['fiber', 'copper']).nullable(),
   pathIds: z.array(id).max(30).refine(ids => new Set(ids).size === ids.length).optional(), shaft: str(64).optional(), routeProof: str(1000000).optional(),
+  preOverrideM: num.min(0).nullable().optional(),
   lengthOverrideM: num.min(0).max(100000).nullable(), purpose: z.enum(['wan', 'uplink', 'access', 'server', 'inter-floor', 'management', 'other']), status: z.enum(['planned', 'existing', 'installed']), notes: str(),
 });
 

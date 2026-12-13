@@ -53,13 +53,19 @@ export function floorAreaM2(f: Floor, rooms: Room[]): { m2: number | null; basis
 }
 
 export function generatePlan(inp: PlanInput): PlanOutput {
-  const { project, requirements: reqs, catalog, rooms, surveys } = inp;
+  const { project, catalog, rooms, surveys } = inp;
   const s = project.settings;
   const products: ProductMap = toProductMap(catalog);
   const floors = [...inp.floors].sort((a, b) => a.level - b.level);
   const report: PlanReport = { calculations: [], assumptions: [], missing: [], conflicts: [], notes: [] };
   const out: PlanOutput = { devices: [], connections: [], racks: [], networks: [], report };
   if (!floors.length) { report.missing.push('No floors defined: add a floor (and upload its plan) before generating a design.'); return out; }
+
+  const reqs = inp.requirements.filter(r=>{
+    if (!r.floorId || floors.some(f=>f.id===r.floorId)) return true;
+    report.missing.push(`${r.key} excluded until missing floor ${r.floorId} is resolved.`);
+    return false;
+  });
 
   // ---- naming
   const counters: Record<string, number> = {};

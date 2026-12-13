@@ -30,6 +30,12 @@ describe('network math', () => {
     expect(gatewayInside('10.0.0.0/24', '10.0.0.1')).toBe(true);
     expect(gatewayInside('10.0.0.0/24', '10.0.1.1')).toBe(false);
   });
+  it('rejects network and broadcast gateways while retaining point-to-point addressing',()=>{
+    const n={id:'n',name:'LAN',projectId:'p1',subnet:'10.0.0.0/30',vlanId:null,purpose:'',assumption:'',origin:'technician' as const};
+    for(const gateway of ['10.0.0.0','10.0.0.3'])
+      expect(checkNetworks([{...n,gateway}],()=>1)).toContainEqual(expect.objectContaining({level:'fail'}));
+    expect(checkNetworks([{...n,subnet:'10.0.0.0/31',gateway:'10.0.0.0'}],()=>1)).toEqual([]);
+  });
   it('flags overlapping and undersized networks', () => {
     const base = { projectId: 'p1', gateway: '', purpose: '', assumption: '', origin: 'technician' as const };
     const issues = checkNetworks([
@@ -192,6 +198,26 @@ describe('plan generation and validation', () => {
   ];
   const run = () => generatePlan({ project, floors: [f], rooms, annotations: [], requirements: reqs, surveys: [], catalog: DEMO_CATALOG, keptDevices: [] });
 
+  it('surfaces changed fixed endpoint and rack demand without modifying a proposal',()=>{
+    const out=run();
+    const requirements=[{...reqs[0],value:41},newRequirement('p1','equipment.rack',1,{status:'accepted',quantityKind:'fixed'})];
+    const m=buildReport({project,building:null,floors:[f],rooms,annotations:[],...out,racks:[],requirements,surveys:[]},DEMO_CATALOG);
+    expect(m.validation.filter(r=>r.rule==='HW-QTY')).toHaveLength(2);
+    expect(out.devices.filter(d=>d.endpointKind==='desktop').reduce((n,d)=>n+d.quantity,0)).toBe(40);
+  });
+  it('does not distribute demand for a removed floor across remaining floors',()=>{
+    const out=generatePlan({project,floors:[f],rooms,annotations:[],requirements:[{...reqs[0],floorId:'gone'}],
+      surveys:[],catalog:DEMO_CATALOG,keptDevices:[]});
+    expect(out.devices.some(d=>d.endpointKind==='desktop')).toBe(false);
+    expect(out.report.missing.join(' ')).toContain('gone');
+  });
+  it('does not certify network capacity for unassigned endpoints or unmapped wireless clients',()=>{
+    const out=run();
+    const m=buildReport({project,building:null,floors:[f],rooms,annotations:[],...out,
+      devices:out.devices.map(d=>d.endpointKind==='desktop'?{...d,networkIds:[]}:d),requirements:reqs,surveys:[]},DEMO_CATALOG);
+    expect(m.validation.map(r=>r.rule)).toEqual(expect.arrayContaining(['LG-MEMBERSHIP','LG-CLIENTS']));
+    expect(m.validation.some(r=>r.rule==='LG-NETWORK' && r.status==='pass')).toBe(false);
+  });
   it('does not invent an AP when neither area nor demand is known', () => {
     const plan = generatePlan({ project, floors: [floor({ pxPerM: null })], rooms: [], annotations: [], requirements: reqs, surveys: [], catalog: DEMO_CATALOG, keptDevices: [] });
     expect(plan.devices.some(d => d.type === 'access-point')).toBe(false);
@@ -259,6 +285,13 @@ describe('plan generation and validation', () => {
     const field = buildReport(bundle, DEMO_CATALOG);
     expect(field.wifi[0].analysis?.min).toBe(-80);
     expect(field.validation).not.toContainEqual(expect.objectContaining({ rule: 'WF-WEAK', status: 'pass' }));
+  });
+  it('does not report a shared port as a single valid peer',()=>{
+    const out=run();
+    const link=out.connections.find(c=>out.devices.some(d=>d.id===c.aDeviceId && d.type==='switch') && c.aPorts.length)!;
+    const m=buildReport({project,building:null,floors:[f],rooms,annotations:[],...out,
+      connections:[...out.connections,{...link,id:'duplicate'}],requirements:reqs,surveys:[]},DEMO_CATALOG);
+    expect(m.ports.map(toCsv).join(' ')).toContain('CONFLICT');
   });
   it('exports CSV with unknowns left unknown', () => {
     const out = run();

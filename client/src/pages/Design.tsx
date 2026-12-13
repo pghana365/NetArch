@@ -3,7 +3,7 @@ import type { Connection, ConnectionPurpose, Device, LogicalNetwork, Pt, Rack, C
 import { routeCable } from '@shared/routing.ts';
 import { generatePlan } from '@shared/planner.ts';
 import { allocatePorts, portSummary, portTable, poeReports, POE_LABEL, speedLabel } from '@shared/ports.ts';
-import { CABLE_LABEL, applyCableSuggestions, buildEquipmentList, estimateLength } from '@shared/cabling.ts';
+import { baselineLabel, lengthEdit, CABLE_LABEL, applyCableSuggestions, buildEquipmentList, estimateLength } from '@shared/cabling.ts';
 import { autoPlaceRack, rackHeight, rackSummary } from '@shared/racks.ts';
 import { assignedHosts, checkNetworks } from '@shared/net.ts';
 import { uid } from '@shared/geometry.ts';
@@ -56,7 +56,7 @@ function GenerateTab() {
 
   const generate = () => {
     const generatedExists = bundle.devices.some((d) => d.origin === 'generated');
-    if (generatedExists && !confirmAction('Regenerate the design? Generated devices, connections and racks are replaced. Devices you created or modified are kept (their connections to generated devices are dropped).')) return;
+    if (generatedExists && !confirmAction('Archive the pilot record in Documentation before regenerating. Regenerate the design? Generated devices, connections and racks are replaced. Devices you created or modified are kept (their connections to generated devices are dropped).')) return;
     const kept = bundle.devices.filter((d) => d.origin !== 'generated');
     const keptIds = new Set(kept.map((d) => d.id));
     const out = generatePlan({ project: bundle.project, floors: bundle.floors, rooms: bundle.rooms, annotations: bundle.annotations, requirements: bundle.requirements.filter((r) => r.status === 'accepted'), surveys: bundle.surveys, catalog, keptDevices: kept, previousNetworks: bundle.networks });
@@ -276,7 +276,8 @@ function ConnectionsTab() {
                     {c.cableRationale && c.cableTypeSource !== 'technician' && <div className="faint small">{c.cableRationale}</div>}
                   </td>
                   <td style={{ minWidth: 150 }}>
-                    <NumInput value={c.lengthOverrideM} min={0} onChange={(v) => patch(c.id, { lengthOverrideM: v })} placeholder={len?.perCableM != null ? `${fmt(len.perCableM, 1)} est.` : 'unknown'} />
+                    <NumInput value={c.lengthOverrideM} min={0} onChange={(v) => patch(c.id, lengthEdit(c, v, len))} placeholder={len?.perCableM != null ? `${fmt(len.perCableM, 1)} est.` : 'unknown'} />
+                    {baselineLabel(c) && <div className="small" style={{whiteSpace:'normal'}}>{baselineLabel(c)}</div>}
                     <div className="faint small">{c.lengthOverrideM != null ? 'technician-entered' : len?.source === 'estimate' ? 'estimated' : 'unknown'}</div>
                   </td>
                   <td>{len && <details style={{minWidth:150}}>

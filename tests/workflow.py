@@ -1,5 +1,5 @@
-"""Run after npm run build with Playwright, Pillow, Chromium and pdftotext installed."""
-import csv, io, os, re, socket, subprocess, tempfile, time
+"""Run after npm run build with Playwright, Pillow, Chromium and Poppler utilities installed."""
+import base64, csv, io, json, os, re, socket, subprocess, tempfile, time
 from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
@@ -46,6 +46,13 @@ def setup(base):
             'file':dict(name=f'plan{level}.png',mimeType='image/png',buffer=buf.getvalue())}).json()
         assert api.patch(base+'/api/floors/'+f['id'],data=dict(pxPerM=25,scaleSource='calibrated',
             calibration=dict(reference=f'CAL-TEST-{level}',a=dict(x=0,y=0),b=dict(x=250,y=0),meters=10))).ok
+        # Exercise check storage using only the existing test calibration fixture.
+        endpoint=base+'/api/floors/'+f['id']
+        cal=api.get(url).json()['floors'][level]['calibration']
+        check=dict(cal,method='Regression fixture',reference='CHECK-TEST',measuredOn=time.strftime('%Y-%m-%d',time.gmtime()))
+        assert api.patch(endpoint,data=dict(dimensionCheck=check)).status==400
+        check['b']=dict(x=0,y=cal['b']['x']//2)
+        assert api.patch(endpoint,data=dict(dimensionCheck=check)).ok
         common = dict(projectId=pid,floorId=f['id'])
         for kind,x,width in [('equipment',20,160),('office',180,600)]:
             rooms.append(dict(**common,id=kind+str(level),name=kind,roomType=kind,
@@ -83,6 +90,23 @@ def exercise(base,path):
     for name in ['Setup & assumptions','Requirements','Floor plans','Wi-Fi survey','Catalog & recommend','Network design']:
         click(name)
         inspect(p)
+        if name=='Floor plans':
+            click('Set scale / check')
+            image=p.locator('.canvaswrap svg image').first.bounding_box()
+            for x in (0.3,0.6):
+                p.mouse.click(image['x']+x*image['width'],image['y']+image['height']/2)
+            panel=p.locator('aside.inspector')
+            panel.locator('input[maxlength="120"]').fill('Regression fixture')
+            panel.locator('input[type=date]').fill(time.strftime('%Y-%m-%d',time.gmtime()))
+            panel.locator('input[maxlength="240"]').fill('UI-CHECK')
+            span=panel.get_by_label('Span in metres')
+            meters=api.get(url).json()['floors'][0]['calibration']['meters']
+            span.fill(str(meters))
+            span.fill('-1')
+            assert panel.get_by_text('Save check').is_disabled()
+            span.fill(str(meters))
+            click('Save check')
+            panel.get_by_text('UI-CHECK',exact=False).wait_for()
     click('Generate design')
     p.get_by_text('All changes saved',exact=True).wait_for()
     for name in ['Topology','Floor map','Equipment & cost','Connections','Ports & PoE','Racks','Logical networks','Validation','Documentation']:
@@ -95,6 +119,29 @@ def exercise(base,path):
                     a.right<=b.left || b.right<=a.left || a.bottom<=b.top || b.bottom<=a.top));
             }""")
     b=api.get(url).json()
+    with p.expect_download() as proposal:
+        click('Save pilot record (JSON)')
+    original=json.loads(proposal.value.path().read_text())
+    assert original['lastGeneration']['calculations']
+    assert original['project']['devices']==b['devices']
+    for f in original['project']['floors']:
+        key=f['file']['storedName']
+        assert base64.b64decode(original['originals'][key].split(',')[1])==api.get(base+'/files/'+key).body()
+        assert f['checks'][0]['reference']=='CHECK-TEST' and f['calibration']['reference'].startswith('CAL-TEST')
+    assert original['selectedProducts']
+    # A separate editor changes a catalog label while Documentation is already open.
+    selected=original['selectedProducts'][0]
+    product_url=base+'/api/catalog/'+selected['id']
+    renamed=dict(selected,model=selected['model']+'-EDIT')
+    assert api.put(product_url,data=renamed).ok
+    with p.expect_download() as edited:
+        click('Save pilot record (JSON)')
+    updated=json.loads(edited.value.path().read_text())
+    assert renamed['model'] in api.get(url+'/reports/equipment.csv').text()
+    assert renamed['model'] in [p['model'] for p in updated['selectedProducts']]
+    assert api.put(product_url,data=selected).ok
+    initial=original['cables']['rows'][1][7]
+    assert isinstance(initial,(int,float))
     print('Design',[(d['name'],d['quantity']) for d in b['devices']])
     print('Networks',[(n['name'],n['subnet']) for n in b['networks']])
     print('Racks',[(r['name'],len(r['items'])) for r in b['racks']])
@@ -150,7 +197,12 @@ def exercise(base,path):
         p.get_by_text('Download',exact=True).nth(2).click()
     b=api.get(url).json()
     assert b['connections'][1]['lengthOverrideM']==26
+    assert b['connections'][1]['preOverrideM']==initial
+    assert original['project']['connections'][1]['lengthOverrideM'] is None
     p.reload()
+    click('Floor plans')
+    p.locator('aside.inspector').get_by_text('UI-CHECK',exact=False).wait_for()
+    assert 'CAL-TEST' in p.locator('aside.inspector').inner_text()
     click('Network design')
     click('Connections')
     assert lengths.nth(1).input_value()=='26'
@@ -160,8 +212,34 @@ def exercise(base,path):
         return r.body()
     exports={k:list(csv.reader(io.StringIO(report(k+'.csv').decode('utf-8-sig'))))[1:]
              for k in ['validation','equipment','cables','racks','ports','cost','networks','evidence']}
+    click('Documentation')
+    with p.expect_download() as current:
+        click('Save pilot record (JSON)')
+    saved=json.loads(current.value.path().read_text())
+    assert saved['project']==b
+    assert saved['cables']['rows'][1][7]==26 and original['cables']['rows'][1][7]==initial
+    def cells(rows):
+        return [[str(v) for v in row] for row in rows]
+    assert cells(saved['cables']['rows'])==exports['cables']
+    assert cells(saved['evidence']['rows'])==exports['evidence']
+    assert [[v['status'].upper(),v['category'],v['rule'],v['title'],v['description'],v['recommendation']]
+            for v in saved['validation']]==exports['validation']
+    assert sum(int(row[5]) for row in exports['equipment'])==sum(d['quantity'] for d in b['devices']
+        if d['type']!='internet' and d['status'] not in ('existing','reuse'))+len(b['racks'])
+    assert float(next(row[4] for row in exports['cost'] if 'lower bound' in row[1]))==round(saved['costs']['grandTotalKnown'],2)
+    assert [row[:4] for row in exports['networks']]==[[n['name'],str(n['vlanId']),n['subnet'],n['gateway']] for n in b['networks']]
+    assert sorted((row[0],row[3]) for row in exports['racks'])==sorted((r['name'],ids[i['deviceId']]['name']) for r in b['racks'] for i in r['items'])
+    peers={}
+    for c in b['connections']:
+        for side,other in [('a','b'),('b','a')]:
+            d=ids[c[side+'DeviceId']]
+            if d['type'] in ('switch','router','firewall'):
+                for i,port in enumerate(c[side+'Ports']):
+                    peers[d['name'],port]=(ids[c[other+'DeviceId']]['name'],str(c[other+'Ports'][i]))
+    assert {(row[0],int(row[1].lstrip('SFP+WAN'))):(row[6],row[7]) for row in exports['ports'] if row[6]!='(free)'}==peers
     register=str(exports['evidence'])
     assert all(x in register for x in ['CAL-TEST-0','PATH-TEST','FIELD-TEST-REF','plan1.png'])
+    assert 'UI-CHECK' in register and 'Calculated minus independent -5 m' in register
     assert 'OLD-TEST-REF' not in register
     assert Path(dl.value.path()).read_bytes()==report('cables.csv')
     schedule={row[0]:row for row in exports['cables']}
@@ -172,12 +250,20 @@ def exercise(base,path):
             for side,col in [('a',1),('b',3)]:
                 assert row[col]==ids[c[side+'DeviceId']]['name']
                 assert row[col+1].lstrip('SFP+WAN')==str(c[side+'Ports'][i])
+    assert 'Pre-override estimate' in exports['cables'][1][-1]
+    assert 'estimate minus entry' in exports['cables'][1][-1]
     assert exports['cables'][1][7:9]==['26','technician']
     assert len(exports['racks'])==sum(len(r['items']) for r in b['racks'])
     assert len(exports['networks'])==len(b['networks'])
     assert any('lower bound' in str(row) for row in exports['cost'])
     pdf=subprocess.check_output(['pdftotext','-layout','-','-'],input=report('report.pdf')).decode()
-    for field in ['Pilot evidence','FIELD-TEST-REF','CAL-TEST-0','Workflow 6','Guest Wi-Fi','Cameras-01','Switch-02','26','82']:
+    pdf_path=root/'report.pdf'
+    pdf_path.write_bytes(report('report.pdf'))
+    subprocess.run(['pdfdetach','-saveall',str(pdf_path)],cwd=root,check=True)
+    for f in b['floors']:
+        key=f['file']['storedName']
+        assert (root/key).read_bytes()==api.get(base+'/files/'+key).body()
+    for field in ['CHECK-TEST','Pilot evidence','FIELD-TEST-REF','CAL-TEST-0','Workflow 6','Guest Wi-Fi','Cameras-01','Switch-02','26','82']:
         assert field in pdf,field
     print('Export rows', {k:len(v) for k,v in exports.items()})
     for device in ids.values():
@@ -202,6 +288,7 @@ def exercise(base,path):
     assert any('riser0' in row[18] and 'riser1' in row[18] and row[14]=='3.5' for row in exports['cables'])
     assert guarded
     # Delete a populated network, verify both collections, then restore the fixture for backup.
+    click('Network design')
     click('Logical networks')
     p.locator('tbody tr').first.locator('button.danger').click()
     p.get_by_text('All changes saved',exact=True).wait_for()
@@ -214,6 +301,21 @@ def exercise(base,path):
     for key in ['networks','devices']:
         assert api.put(url+'/collections/'+key,data=b[key]).ok
     b=api.get(url).json()
+    floor=b['floors'][0]
+    endpoint=base+'/api/floors/'+floor['id']
+    rooms=b['rooms']
+    assert api.put(url+'/collections/rooms',data=[]).ok
+    assert api.put(url+'/collections/rooms',data=rooms).ok
+    assert api.patch(endpoint,data=dict(calibration=None)).ok
+    source=floor['file']
+    raw=api.get(base+'/files/'+source['storedName']).body()
+    assert api.post(endpoint+'/plan', multipart={'file':dict(name=source['originalName'],mimeType=source['mime'],buffer=raw)}).ok
+    b=api.get(url).json()
+    revised=b['floors'][0]
+    assert revised['pxPerM'] is None and not revised['checks']
+    assert revised['history'][-2]['checks']==floor['checks']
+    assert revised['history'][-2]['rooms']==[r for r in rooms if r['floorId']==floor['id']]
+    assert source['storedName'].encode() in report('evidence.csv')
     assert not errors,errors
     return b,p
 
@@ -233,5 +335,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as w:
         assert api.get(restored+path).json()==bundle
         assert 'FIELD-TEST-REF' in api.get(restored+path+'/reports/evidence.csv').text()
         assert api.get(restored+path+'/reports/report.pdf').ok
+        key=bundle['floors'][0]['history'][-1]['file']['storedName']
+        assert api.get(restored+'/files/'+key).body()==(root/key).read_bytes()
         print('Restored bundle matches')
     browser.close()

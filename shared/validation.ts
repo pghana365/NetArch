@@ -7,11 +7,12 @@ import { projectCriteria } from './project-criteria.ts';
 import { verifiedSpecs, captureEvidence, reviewDate, statusOf } from './evidence.ts';
 import { specsOf, poeDraw } from './ports.ts';
 import { rackHeight, rackSummary } from './racks.ts';
-import { reqBool, reqNumber, reqText } from './requirements.ts';
-import { analyzeSurvey } from './wifi.ts';
+import { REQUIREMENT_DEFS, reqBool, reqNumber, reqText } from './requirements.ts';
+import { analyzeSurvey, matchesFloor } from './wifi.ts';
 import { assignedHosts, checkNetworks } from './net.ts';
 
 export interface ValidationInput {
+  projectId?: string;
   settings: ProjectSettings;
   budget: number | null;
   floors: Floor[];
@@ -27,7 +28,7 @@ export interface ValidationInput {
 }
 
 export function validate(inp: ValidationInput): ValidationResult[] {
-  const { settings: s, floors, rooms, annotations, devices, connections, racks, requirements: reqs, surveys } = inp;
+  const { settings: s, floors, rooms, annotations, devices, connections, racks, surveys } = inp;
   const products = toProductMap(inp.catalog);
   const out: ValidationResult[] = [];
   const add = (rule: string, category: ValidationResult['category'], status: ValidationStatus, title: string, description: string, affected: ValidationResult['affected'] = [], recommendation = '') =>
@@ -37,6 +38,12 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   const real = devices.filter((d) => d.type !== 'internet');
   const gear = devices.filter((d) => ['switch', 'router', 'firewall', 'access-point', 'server', 'controller', 'ups'].includes(d.type));
 
+  const reqs = inp.requirements.filter(r=>{
+    if (!r.floorId || floors.some(f=>f.id===r.floorId)) return true;
+    if (r.status==='accepted') add('OV-SCOPE','overall','fail','Requirement references missing floor',
+      r.key+' excluded until floor '+r.floorId+' is resolved.');
+    return false;
+  });
   if (!reqs.some(r => r.status === 'accepted'))
     add('OV-REQUIREMENTS', 'overall', 'unverified', 'No accepted requirements', 'The design cannot be checked against project demand until requirements are accepted.');
   if (!devices.length) {
@@ -91,8 +98,9 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     const { controllerFamily, maxAps } = specsOf(controller, products);
     if (!controllerFamily || !maxAps) continue;
     const managed = devices.filter(d => d.type === 'access-point' && specsOf(d, products).controllerFamily === controllerFamily);
-    if (managed.length > maxAps) add('HW-AP-LIMIT', 'hardware', 'warning', `${controller.name}: review AP allocation`,
-      `${managed.length} APs in this family, controller limit ${maxAps}. Verify allocation across controllers.`, [dev(controller)]);
+    const units = managed.reduce((sum,d)=>sum+d.quantity,0);
+    if (units > maxAps) add('HW-AP-LIMIT', 'hardware', 'warning', `${controller.name}: review AP allocation`,
+      `${units} APs in this family, controller limit ${maxAps}. Verify allocation across controllers.`, [dev(controller)]);
   }
   for (const ups of devices.filter(d => d.type === 'ups')) {
     const limit = specsOf(ups, products).outputW;
@@ -108,22 +116,31 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     ['equipment.router', 'routers', (d) => d.type === 'router'],
     ['equipment.firewall', 'firewalls', (d) => d.type === 'firewall'],
   ];
+  for (const def of REQUIREMENT_DEFS.filter(d=>d.category==='endpoints' && d.quantity)) {
+    const kind = def.key.slice('endpoints.'.length);
+    fixedChecks.push([def.key,def.label,d=>kind==='server' ? d.type==='server' : d.type==='endpoint' && d.endpointKind===kind]);
+  }
   for (const [key, label, f] of fixedChecks) {
     const r = reqNumber(reqs, key);
-    if (r?.kind === 'fixed') {
+    if (r?.kind === 'fixed' && !reqs.some(q=>q.key===key && q.status==='accepted' && q.quantityKind!=='fixed')) {
       const n = devices.filter(f).reduce((a, d) => a + d.quantity, 0);
       if (n !== r.value) add('HW-QTY', 'hardware', 'warning', `Fixed ${label} quantity differs`, `Technician fixed ${r.value} ${label}; the design contains ${n}.`, [], 'Adjust the design or update the requirement. The tool will not silently override a fixed quantity.');
     }
   }
-  if (racks.length) { const rr = reqNumber(reqs, 'equipment.rack'); if (rr?.kind === 'fixed' && rr.value !== racks.length) add('HW-QTY', 'hardware', 'warning', 'Fixed rack quantity differs', `Technician fixed ${rr.value} rack(s); the design contains ${racks.length}.`, [], ''); }
+  const rr = reqNumber(reqs, 'equipment.rack');
+  if (rr?.kind === 'fixed' && rr.value !== racks.length) add('HW-QTY', 'hardware', 'warning', 'Fixed rack quantity differs', `Technician fixed ${rr.value} rack(s); the design contains ${racks.length}.`, [], '');
   const reuse = reqText(reqs, 'pref.reuse');
   if (reuse) add('HW-REUSE', 'hardware', 'unverified', 'Reuse of existing hardware', `Requirement: reuse "${reuse}". Compatibility with the new design cannot be verified automatically.`, [], 'Add the existing devices (status "existing"/"reuse") with their real specifications and re-validate.');
 
   // ---------- connectivity ----------
   const inet = devices.find((d) => d.type === 'internet');
   if (devices.length && !inet) add('CN-WAN', 'connectivity', 'unverified', 'No Internet/WAN node', 'The topology has no Internet node, so reachability to the WAN cannot be checked.', [], 'Add an Internet node and connect it to the router/firewall.');
+  const links = connections.filter(c=>byId.has(c.aDeviceId) && byId.has(c.bDeviceId) && c.aDeviceId!==c.bDeviceId);
+  for (const c of connections) if (c.aDeviceId===c.bDeviceId)
+    add('CN-SELF','connectivity','fail','Self-connected device', (byId.get(c.aDeviceId)?.name ?? c.aDeviceId)+' connects to itself on '+c.id,
+      [{kind:'connection',id:c.id}]);
   const connected = new Set<string>();
-  for (const c of connections) { connected.add(c.aDeviceId); connected.add(c.bDeviceId); }
+  for (const c of links) { connected.add(c.aDeviceId); connected.add(c.bDeviceId); }
   const dangling = connections.filter((c) => !byId.has(c.aDeviceId) || !byId.has(c.bDeviceId));
   if (dangling.length) add('CN-DANGLING', 'connectivity', 'fail', 'Connections reference missing devices', `${dangling.length} connection(s) point to deleted devices.`, dangling.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Delete these connections.');
   const disconnected = devices.filter((d) => d.type !== 'patch-panel' && d.type !== 'ups' && !connected.has(d.id) && !(d.type === 'internet' && devices.length === 1));
@@ -131,7 +148,7 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   if (inet) {
     const adj = new Map<string, string[]>();
     const link = (a: string, b: string) => { if (!adj.has(a)) adj.set(a, []); adj.get(a)!.push(b); };
-    for (const c of connections) { link(c.aDeviceId, c.bDeviceId); link(c.bDeviceId, c.aDeviceId); }
+    for (const c of links) { link(c.aDeviceId, c.bDeviceId); link(c.bDeviceId, c.aDeviceId); }
     const seen = new Set([inet.id]); const q = [inet.id];
     while (q.length) for (const n of adj.get(q.pop()!) ?? []) if (!seen.has(n)) { seen.add(n); q.push(n); }
     const unreachable = devices.filter((d) => d.type !== 'patch-panel' && connected.has(d.id) && !seen.has(d.id));
@@ -145,8 +162,10 @@ export function validate(inp: ValidationInput): ValidationResult[] {
       const d = byId.get(side === 'a' ? c.aDeviceId : c.bDeviceId);
       if (!d) continue;
       const ps = side === 'a' ? c.aPorts : c.bPorts;
+      if (ps.length > c.count) add('CN-EXCESS','connectivity','fail','Excess port assignments',
+        d.name+' has '+ps.length+' assignments for '+c.count+' cables on '+c.id,[dev(d),{kind:'connection',id:c.id}]);
       if (!portsOf(d, products).length) { if (d.type !== 'internet') unknownPorts.push(d.name); continue; }
-      if (ps.length !== c.count && !unassigned.includes(c)) unassigned.push(c);
+      if (ps.length < c.count && !unassigned.includes(c)) unassigned.push(c);
     }
   }
   if (unassigned.length) add('CN-PORTS', 'connectivity', 'warning', 'Connections with unassigned ports', `${unassigned.length} connection(s) have fewer assigned ports than cables.`, unassigned.map((c) => ({ kind: 'connection' as const, id: c.id })), 'Run "Auto-assign ports" or assign ports manually.');
@@ -166,6 +185,8 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     if (dup.length || range.length) invalidAssignments.add(d.id);
     if (range.length) add('CN-RANGE', 'connectivity', 'fail', 'Port does not exist', `${d.name} has ${ports.length} ports but port(s) ${range.join(', ')} are assigned.`, [dev(d)], 'Choose existing ports.');
     const sm = portSummary(d, connections, products);
+    if (sm.shortage || connections.some(c=>(c.aDeviceId===d.id && c.aPorts.length!==c.count) ||
+      (c.bDeviceId===d.id && c.bPorts.length!==c.count))) invalidAssignments.add(d.id);
     if (sm.shortage > 0) add('CN-SHORTAGE', 'connectivity', 'fail', 'Port shortage', `${d.name}: ${sm.required} connections required but only ${sm.total} ports exist (short by ${sm.shortage}).`, [dev(d)], 'Add a switch or choose a model with more ports.');
   }
   for (const c of connections) {
@@ -198,12 +219,19 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   const stale = devices.filter(d => d.networkIds.some(id => !networkIds.has(id)));
   if (stale.length) add('LG-NETWORK', 'connectivity', 'fail', 'Missing logical network',
     'Devices reference a removed network: ' + stale.map(d => d.name).join(', '), stale.map(dev));
+  const missingMembership = devices.filter(d=>['endpoint','server','access-point'].includes(d.type) && !d.networkIds.length);
+  if (missingMembership.length) add('LG-MEMBERSHIP','connectivity','unverified','Network assignments missing',
+    missingMembership.map(d=>d.name).join(', ')+'. Confirm intended memberships before checking capacity.',missingMembership.map(dev));
+  const wirelessDemand = reqNumber(reqs,'endpoints.wireless-clients')?.value;
+  const wirelessUnmapped = (wirelessDemand ?? 0)>0 || reqBool(reqs,'tech.guest-network')===true;
+  if (wirelessUnmapped) add('LG-CLIENTS','connectivity','unverified','Wireless subnet capacity unverified',
+    'Concurrent clients: '+(wirelessDemand ?? 'unknown')+'. AP memberships do not allocate client addresses. Confirm per-network DHCP pools and reservations.');
   if (nets.length) {
     const issues = checkNetworks(nets, n => assignedHosts(n, devices));
     for (const i of issues) add('LG-NETWORK', 'connectivity', i.level, 'Logical network problem', i.message, [], 'Edit the network in Logical design.');
     const incomplete = nets.some(n=>!n.gateway.trim());
     if (incomplete) add('LG-GATEWAY','connectivity','unverified','Gateway information incomplete','Confirm gateways or document intentionally isolated networks.');
-    if (!issues.length && !stale.length && !incomplete) add('LG-NETWORK', 'connectivity', 'pass', 'Logical networks consistent', `${nets.length} network(s): valid CIDRs, no overlaps, unique VLAN IDs, gateways inside subnets.`, [], '');
+    if (!issues.length && !stale.length && !missingMembership.length && !wirelessUnmapped && !incomplete) add('LG-NETWORK', 'connectivity', 'pass', 'Logical networks consistent', `${nets.length} network(s): valid CIDRs, no overlaps, unique VLAN IDs, gateways inside subnets.`, [], '');
     const gen = nets.filter((n) => n.origin === 'generated');
     if (gen.length) add('LG-ASSUMED', 'connectivity', 'unverified', 'VLAN/IP plan is an assumption', `${gen.length} network(s) use generated VLAN IDs and 10.x addressing as planning conventions. Confirm against the organisation's IP plan.`, [], 'Review and adjust VLANs/subnets.');
   }
@@ -219,7 +247,7 @@ export function validate(inp: ValidationInput): ValidationResult[] {
       if (!peer?.poePowered) return false;
       const assigned = c.aDeviceId === d.id ? c.aPorts : c.bPorts;
       const standard = poeDraw(peer, products).requires;
-      return !currentHardware(peer) || (peer.powerDrawW!=null && !peer.notes.trim()) || assigned.length !== c.count || !standard || standard === 'none';
+      return invalidAssignments.has(peer.id) || !currentHardware(peer) || (peer.powerDrawW!=null && !peer.notes.trim()) || assigned.length !== c.count || !standard || standard === 'none';
     });
     if (incomplete) add('PW-STANDARD', 'power', 'unverified', `${d.name}: PoE delivery unconfirmed`, 'Check current source and load datasheets, draw references, required standards and port assignments.', [dev(d)]);
     if (r.budgetW == null) { add('PW-BUDGET', 'power', 'unverified', 'PoE budget unknown', `${d.name} powers ${r.poePortsUsed} device(s) but its PoE budget is not recorded.`, [dev(d)], 'Record the PoE power budget from the datasheet.'); continue; }
@@ -236,21 +264,28 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   }
 
   // ---------- physical ----------
-  const placeable = real.filter((d) => d.type !== 'patch-panel');
-  const unplaced = placeable.filter((d) => !d.floorId);
+  for (const d of devices) {
+    if ((inp.projectId && d.projectId !== inp.projectId) ||
+        (d.floorId && !floors.some(f=>f.id===d.floorId && f.projectId===d.projectId)))
+      add('PH-REFERENCE','physical','fail','Invalid device location',d.name+' references an unavailable floor or another project.',[dev(d)]);
+  }
+  const unplaced = real.filter((d) => !d.floorId);
   if (unplaced.length) add('PH-UNPLACED', 'physical', 'warning', 'Devices not placed on a floor', unplaced.map((d) => d.name).join(', '), unplaced.map(dev), 'Drag the device onto the floor plan.');
   if (floors.length && !rooms.some((r) => r.roomType === 'equipment' || r.roomType === 'server-room')) add('PH-EQROOM', 'physical', 'warning', 'No equipment room marked', 'No room is marked as an equipment/server room.', [], 'Draw the equipment room on the floor plan and set its type.');
   if (!floors.length) add('PH-SITE','physical','unverified','No floors recorded','Obtain plans and survey each floor.');
   const uncal = floors.filter(f => !f.pxPerM);
   for (const f of floors) {
-    if (f.pxPerM && (!f.calibration?.reference?.trim() || !f.scaleSource))
+    if (f.pxPerM && (!f.calibration?.reference?.trim() || !f.calibration.method?.trim() || !f.calibration.measuredOn || !f.scaleSource))
       add('PH-BASELINE','physical','unverified',f.name+' · scale evidence missing','Confirm the plan revision and measured baseline. Check a second dimension.',[{kind:'floor',id:f.id}]);
+    if (f.pxPerM) add('PH-CHECK','physical','unverified', f.name+' · scale accuracy unverified',
+      f.checks?.length ? 'Review signed differences and uncertainty against approved criteria.' : 'Record an independent dimension on another span.',
+      [{kind:'floor',id:f.id}]);
     if (!rooms.some(r=>r.floorId===f.id)) add('PH-ROOMS','physical','unverified',f.name+' · no room boundaries','Confirm accessible areas, walls and restricted zones before using area estimates.');
   }
   if (uncal.length) add('PH-SCALE', 'physical', 'warning', 'Floor scale not calibrated', `${uncal.map((f) => f.name).join(', ')}: cable lengths and areas cannot be computed.`, uncal.map((f) => ({ kind: 'floor' as const, id: f.id })), 'Calibrate the scale with a known distance (Floors → Calibrate).');
   const noPlan = floors.filter((f) => !f.previewName);
   if (noPlan.length) add('PH-NOPLAN', 'physical', 'unverified', 'Floor without a plan image', noPlan.map((f) => f.name).join(', '), noPlan.map((f) => ({ kind: 'floor' as const, id: f.id })), 'Upload the floor plan.');
-  for (const d of placeable) {
+  for (const d of real) {
     const hitA = annotations.find((a) => a.kind === 'restricted' && a.floorId === d.floorId && pointInPolygon(d, a.points));
     const hitR = rooms.find((r) => r.floorId === d.floorId && r.constraints.noInstall && pointInRect(d, r.geometry));
     if (hitA || hitR) add('PH-RESTRICTED', 'physical', 'fail', 'Device in a restricted area', `${d.name} is inside ${hitA ? `restricted area "${hitA.label || 'unnamed'}"` : `room "${hitR!.name}" (installation not permitted)`}.`, [dev(d)], 'Move the device.');
@@ -267,7 +302,9 @@ export function validate(inp: ValidationInput): ValidationResult[] {
       add('PH-TYPE','physical',c.cableType?'fail':'unverified',label,'Missing or unsupported cable type.',affected);
     if (c.lengthOverrideM!=null && (!c.notes.trim() || !c.lengthOverrideM))
       add('PH-LENGTH-REF','physical','unverified',label,'Check the entered length and record the measurement method, date and field reference.',affected);
-    if (r.status==='verified installed' && !c.notes.trim())
+    if (r.status==='verified installed' && (invalidAssignments.has(c.aDeviceId) || invalidAssignments.has(c.bDeviceId)))
+      add('PH-ROUTE','physical','unverified',label,'Route confirmation requires valid port assignments at both ends.',affected);
+    else if (r.status==='verified installed' && !c.notes.trim())
       add('PH-ROUTE','physical','unverified',label,'Technician confirmation lacks a field reference.',affected);
     else if (r.status!=='verified installed' || r.conflict)
       add('PH-ROUTE','physical',r.conflict?'fail':r.horizontal==null || r.status==='approximate'?'unverified':'warning',
@@ -299,16 +336,23 @@ export function validate(inp: ValidationInput): ValidationResult[] {
   }
   if (unknownLen) add('PH-CABLE-UNKNOWN', 'physical', 'unverified', 'Cable lengths unknown', `${unknownLen} connection(s) have no length estimate (floor scale, placement or inter-floor data missing).`, [], 'Calibrate floors, place devices, or enter lengths manually.');
   if (estimated) add('PH-CABLE-EST', 'physical', 'unverified', 'Cable lengths are estimates', `${estimated} connection length(s) come from plan geometry and allowances, not from surveyed routes.`, [], 'Replace with measured lengths where known (technician override).');
+  const placements = new Map<string,number>();
+  for (const rk of racks) for (const item of rk.items)
+    placements.set(item.deviceId,(placements.get(item.deviceId) ?? 0)+1);
   for (const rk of racks) {
     const sm = rackSummary(rk, devices, products);
     const issues: string[] = [];
+    const duplicates = sm.items.filter(i=>i.device && (placements.get(i.deviceId) ?? 0)>i.device.quantity);
+    for (const item of duplicates) issues.push(item.device!.name+' mounted more times than available units');
+    const invalidFloor = !!rk.floorId && !floors.some(f=>f.id===rk.floorId && f.projectId===rk.projectId);
+    if (!rk.floorId || invalidFloor) issues.push('Missing or invalid rack floor');
     const ref=[{kind:'rack' as const,id:rk.id}];
     for (const [label,limit,load,key] of [
       ['Weight (kg)',rk.maxKg,sm.weightKg,'weightKg'],['Power (W)',rk.supplyW,sm.powerW,'powerW'],
       ['Cooling (W)',rk.coolingW,sm.powerW,'powerW']
     ] as const) {
       const known=sm.items.reduce((n,i)=>n+(i[key]??0),0);
-      add('PH-RATING','physical',limit!=null && known>limit?'fail':limit==null || load==null || !rk.reference?.trim() || sm.items.some(i=>!i.device || !currentHardware(i.device))?'unverified':'pass',
+      add('PH-RATING','physical',limit!=null && known>limit?'fail':duplicates.length || invalidFloor || limit==null || load==null || !rk.reference?.trim() || sm.items.some(i=>!i.device || !currentHardware(i.device))?'unverified':'pass',
         rk.name+' · '+label,(load??('at least '+known))+' / '+(limit??'unknown')+'. Input ratings approximate heat load. Confirm PoE, UPS losses and airflow.',ref);
     }
     if (rk.clearanceMm==null || sm.clearanceMm==null || sm.clearanceMm<rk.clearanceMm)
@@ -338,7 +382,7 @@ export function validate(inp: ValidationInput): ValidationResult[] {
       if (it.outOfRange) issues.push(`${it.device?.name ?? '?'} exceeds rack height`);
       if (it.overlaps.length) issues.push(`${it.device?.name ?? '?'} overlaps ${it.overlaps.map((id) => byId.get(id)?.name ?? '?').join(', ')}`);
     }
-    const hard = oversized || sm.items.some((i) => i.outOfRange || i.overlaps.length || i.fit === 'not-rackmountable');
+    const hard = invalidFloor || duplicates.length || oversized || sm.items.some((i) => i.outOfRange || i.overlaps.length || i.fit === 'not-rackmountable');
     if (hard) add('PH-RACK', 'physical', 'fail', `${rk.name}: rack layout invalid`, issues.join('; '), [{ kind: 'rack', id: rk.id }], 'Move equipment so units do not overlap or exceed the rack.');
     else if (issues.length) add('PH-RACK', 'physical', 'unverified', `${rk.name}: rack data incomplete`, issues.join('; '), [{ kind: 'rack', id: rk.id }], 'Record rack-unit heights for these devices.');
     else add('PH-RACK', 'physical', 'pass', `${rk.name}: ${sm.usedU}U of ${sm.totalU}U used`, 'No overlaps or overflow among equipment with known dimensions.', [{ kind: 'rack', id: rk.id }]);
@@ -356,6 +400,10 @@ export function validate(inp: ValidationInput): ValidationResult[] {
     add('WF-CLIENTS', 'wifi', 'unverified', 'Concurrent wireless client count missing', 'Coverage area or total users alone cannot verify AP capacity.', [], 'Enter the expected concurrent wireless client count in Requirements.');
   if (wifiRequired && !aps.length) add('WF-NOAP', 'wifi', 'fail', 'Wi-Fi required but no access points', 'Wi-Fi coverage is required but the design has no APs.', [], 'Generate a design or add APs.');
   for (const f of floors) {
+    for (const image of surveys.filter(s=>s.floorId===f.id && s.sourceType==='heatmap-image')) {
+      if (!image.frame || !matchesFloor(image,f))
+        add('WF-ALIGN','wifi','unverified',f.name+' · '+image.name,'Heatmap plan alignment is unavailable or outdated. Re-import and align before using inferred positions.',[{kind:'floor',id:f.id}]);
+    }
     const apsF = aps.filter((a) => a.floorId === f.id);
     const fs = surveys.filter((x) => x.floorId === f.id);
     const structured = fs.filter((x) => !x.synthetic && x.measurements.length);

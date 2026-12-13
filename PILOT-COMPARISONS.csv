@@ -1,0 +1,11 @@
+Criteria ID,Comparison,Site and floor,Object ID,Metric and units,Load case or conditions,NetArch result,NetArch export reference,Independent result,Independent evidence reference,Difference (NetArch minus independent) or mismatch,Uncertainty,Approved rule revision,Reviewer comments,Status,Reviewer,Review date,Action owner and due date,Retest link,Observation ID,Baseline record and revision,Independent method and instrument,Capture date and time zone,Absolute difference,Signed percentage difference,Percentage applicability or exclusion reason,Corrective action,Retest result and units,Retest evidence reference,Retest disposition,Prior observation ID
+01,Floor-plan dimensions,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+02,Device quantities,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+03,Switch port requirements,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+04,PoE consumption,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+05,VLAN and subnet capacity,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+06,Cable lengths,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+07,Rack capacity,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+08,Wi-Fi coverage,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+09,Hardware compatibility,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,
+10,Estimated costs,,,,,,,,,,,,,Unverified,,,,,,,,,,,,,,,,

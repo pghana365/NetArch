@@ -1,3 +1,5 @@
+import { planFiles } from '@shared/planEvidence.ts';
+import { fileUrl } from '../api.ts';
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import type { ValidationResult, ValidationStatus } from '@shared/types.ts';
 import { buildReport } from '@shared/report.ts';
@@ -81,6 +83,41 @@ export function ReportsPage() {
   const model = useMemo(() => buildReport(bundle, catalog), [bundle, catalog]);
   const id = bundle.project.id;
   const exp = async (kind: string) => { if (await flush()) download(reportUrl(id, kind)); };
+  const archive = async () => {
+    if (!(await flush())) return;
+    const state = useStore.getState();
+    if (!state.bundle || state.bundle.project.id !== id) return;
+    // Room edits can archive floor evidence server-side during the flush.
+    const {project, catalog: savedCatalog} = await api.pilotInputs(id);
+    const originals: Record<string,string> = {};
+    for (const file of planFiles(project.floors)) {
+      const response = await fetch(fileUrl(file.storedName));
+      const blob = await response.blob();
+      if (!response.ok || blob.size !== file.size) throw new Error('Missing plan: '+file.originalName);
+      originals[file.storedName] = await new Promise<string>((resolve,reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(blob);
+      });
+    }
+    const report = buildReport(project, savedCatalog);
+    const selected = new Set([...project.devices, ...project.racks].map(item => item.productId));
+    const record = {
+      format: 'netarch-pilot-v1', capturedAt: report.generatedAt,
+      scope: 'Current project view. Last generation notes can predate edits. Original plans embedded as data URLs. Other uploads referenced separately.',
+      project, originals, selectedProducts: savedCatalog.filter(p => selected.has(p.id)),
+      lastGeneration: state.planReport, cables: report.cableSchedule, costs: report.cost,
+      validation: report.validation, evidence: report.evidence,
+      wifi: report.wifi.map(w => ({ floorId:w.floorId, recommendations:w.recommendations })),
+    };
+    const url = URL.createObjectURL(new Blob([JSON.stringify(record,null,2)], { type:'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'pilot-' + id + '-' + report.generatedAt.replace(/[:.]/g,'-') + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  };
   const files: [string, string, string][] = [
     ['report.pdf', 'Design report (PDF)', 'Summary, assumptions, equipment, cost, cabling, ports, racks, networks, Wi-Fi, validation.'],
     ['equipment.csv', 'Equipment list (CSV)', 'Bill of materials with specifications, prices and price notes.'],
@@ -106,6 +143,8 @@ export function ReportsPage() {
           ))}
         </Card>
         <Card title="Report readiness">
+          <button className="btn" onClick={()=>archive().catch(e=>useStore.getState().say("Pilot export failed. "+e.message,true))}>Save pilot record (JSON)</button>
+          <p className="small">Save immediately after generation, before edits or reload. JSON and PDF include original and superseded floor plans. Restrict access and archive all uploads separately.</p>
           <dl className="kv">
             <dt>Devices</dt><dd>{bundle.devices.length}</dd>
             <dt>Connections</dt><dd>{bundle.connections.length}</dd>

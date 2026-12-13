@@ -1,3 +1,4 @@
+import { spanDifference } from '../shared/planEvidence.ts';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -82,6 +83,23 @@ describe('persistence of collections', () => {
 });
 
 describe('floor plan uploads', () => {
+  it('keeps absent scales and invalid distances unverified', () => {
+    const span = {a:{x:0,y:0}, b:{x:125,y:0}, meters:10};
+    expect(spanDifference(null, span)).toBeNull();
+    expect(spanDifference(12.5, {...span,meters:0})).toBeNull();
+    expect(spanDifference(12.5, {...span,b:span.a})).toBeNull();
+  });
+  it('explains unreadable and oversized images without creating floor records',async()=>{
+    const b=await newProject();
+    const huge=Buffer.from(PNG);
+    huge.writeUInt32BE(120000001,16);
+    for (const [data,status,reason] of [[PNG.subarray(0,8),400,/image/i],[huge,413,/120 megapixels/i]] as const) {
+      const result=await addFloor(b.project.id,{data,name:'input.png',type:'image/png'});
+      expect(result.status).toBe(status);
+      expect(result.body.error).toMatch(reason);
+    }
+    expect((await j('/api/projects/'+b.project.id)).body.floors).toHaveLength(0);
+  });
   it('stores a PNG and serves it with a safe type', async () => {
     const b = await newProject();
     const r = await addFloor(b.project.id, { data: PNG, name: 'plan.png', type: 'image/png' });
@@ -106,6 +124,26 @@ describe('floor plan uploads', () => {
   it('does not serve path traversal or unknown names', async () => {
     expect((await fetch(`${base}/files/..%2F..%2Fpackage.json`)).status).toBe(404);
     expect((await fetch(`${base}/files/${crypto.randomUUID()}.png`)).status).toBe(404);
+  });
+  it('retains original upload bytes and a distinct revision after replacement', async () => {
+    const b = await newProject();
+    const {body:f} = await addFloor(b.project.id, { data: PNG, name: 'plan.png', type: 'image/png' });
+    const fd = new FormData();
+    fd.append('file', new Blob([PNG], {type:'image/png'}), 'plan.png');
+    const {body:next} = await j(`/api/floors/${f.id}/plan`, {method:'POST',body:fd});
+    expect(next.history[0].file).toEqual(f.file);
+    expect(next.file.storedName).not.toEqual(f.file.storedName);
+    expect(Buffer.from(await (await fetch(base+'/files/'+f.file.storedName)).arrayBuffer())).toEqual(PNG);
+  });
+  it('rejects incomplete, inconsistent and off-plan scales without changing the floor', async () => {
+    const b = await newProject();
+    const {body:f} = await addFloor(b.project.id);
+    const a = {x:0,y:0}, end = {x:125,y:0};
+    for (const calibration of [{a,b:end},{a,b:end,meters:0},{a,b:a,meters:10},
+      {a,b:end,meters:10,unit:'ft'}, {a,b:{x:-125,y:0},meters:10}, {a,b:end,meters:10}]) {
+      expect((await j('/api/floors/'+f.id,{method:'PATCH',body:JSON.stringify({calibration,pxPerM:1})})).status).toBe(400);
+    }
+    expect((await j('/api/projects/'+b.project.id)).body.floors[0]).toEqual(f);
   });
   it('stores a calibrated scale on the floor', async () => {
     const b = await newProject();
@@ -162,6 +200,7 @@ describe('survey import', () => {
     const r = await upload(b.project.id, f.id, 'heat.png', PNG, 'image/png');
     expect(r.status).toBe(201);
     expect(r.body.sourceType).toBe('heatmap-image');
+    expect(r.body.frame).toMatchObject({plan:f.previewName,width:f.widthPx,height:f.heightPx});
     expect(r.body.measurements).toHaveLength(0);
     expect(r.body.parseNotes.join(' ')).toMatch(/no measurement/i);
   });

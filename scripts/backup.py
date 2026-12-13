@@ -93,17 +93,19 @@ def inspect_data(directory):
                             item["floorId"] == row["floor_id"], "Invalid survey floor")
                 if table not in ("floors", "surveys"):
                     continue
-                ref = item["file"]
-                if ref is None and table == "floors" and item["previewName"] is None:
-                    continue
-                require(isinstance(ref, dict), "Missing file metadata")
-                names = [ref["storedName"]]
-                if table == "floors":
-                    names.append(item["previewName"])
-                for name in names:
-                    require(isinstance(name, str) and Path(name).name == name and
-                            (uploads / name).is_file(), f"Missing or unsafe upload {name}")
-                require((uploads / names[0]).stat().st_size == ref["size"], "Upload size mismatch")
+                revisions = item.get("history", []) if table == "floors" else []
+                for record in [item, *revisions]:
+                    ref = record["file"]
+                    if ref is None and table == "floors" and record["previewName"] is None:
+                        continue
+                    require(isinstance(ref, dict), "Missing file metadata")
+                    names = [ref["storedName"]]
+                    if table == "floors":
+                        names.append(record["previewName"])
+                    for name in names:
+                        require(isinstance(name, str) and Path(name).name == name and
+                                (uploads / name).is_file(), f"Missing or unsafe upload {name}")
+                    require((uploads / names[0]).stat().st_size == ref["size"], "Upload size mismatch")
     return dict(integrity="ok", project_count=len(projects), projects=projects,
                 upload_count=sum(p.is_file() for p in uploads.rglob("*")), sha256=files)
 
